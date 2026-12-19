@@ -27,7 +27,6 @@ impl ChatSelectionState {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     /// Returns `true` if the list is in selecting mode.
     pub(crate) fn is_selecting(&self) -> bool {
         self.selecting
@@ -73,6 +72,21 @@ impl ChatSelectionState {
         self.selecting = false;
         self.selected.clear();
     }
+}
+
+/// True when two chat summaries render identically in the sidebar. The
+/// ordering timestamp is deliberately ignored: an open chat receiving a message
+/// only bumps `last_message_date`, which changes nothing on screen.
+fn sidebar_fields_equal(a: &ChatSummary, b: &ChatSummary) -> bool {
+    a.id == b.id
+        && a.key == b.key
+        && a.display_name == b.display_name
+        && a.is_group == b.is_group
+        && a.service == b.service
+        && a.participants == b.participants
+        && a.unread == b.unread
+        && a.custom_name == b.custom_name
+        && a.custom_avatar_path == b.custom_avatar_path
 }
 
 // ---------------------------------------------------------------------------
@@ -166,14 +180,47 @@ impl super::Ui {
             // later refreshes (every incoming message) at debug.
             let first_load = !ui.notify_swept.get();
             let rows_started = std::time::Instant::now();
-            // Swap the whole model in one go: the ListView rebinds only the
-            // rows on screen. Keep the scroll position across the swap.
+
+            // Diff the new list against what the model already holds: reuse the
+            // existing BoxedAnyObjects for unchanged rows, and skip the model
+            // update entirely when nothing visible changed. A splice of the whole
+            // 1,500-chat model on every message was the main source of jank.
+            let old_chats = std::mem::take(&mut *ui.chats.borrow_mut());
+            let old_objects = std::mem::take(&mut *ui.chat_objects.borrow_mut());
+            let old_positions: HashMap<i64, usize> =
+                old_chats.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+            let same_order = old_chats.len() == chats.len()
+                && old_chats.iter().zip(chats.iter()).all(|(a, b)| a.id == b.id);
+            let mut objects: Vec<glib::BoxedAnyObject> = Vec::with_capacity(chats.len());
+            let mut changed_rows: Vec<usize> = Vec::new();
+            for (i, chat) in chats.iter().enumerate() {
+                if let Some(&old_idx) = old_positions.get(&chat.id) {
+                    if sidebar_fields_equal(&old_chats[old_idx], chat) {
+                        if let Some(obj) = old_objects.get(old_idx) {
+                            objects.push(obj.clone());
+                            continue;
+                        }
+                    }
+                }
+                changed_rows.push(i);
+                objects.push(glib::BoxedAnyObject::new(chat.clone()));
+            }
+
             let adj = ui.chat_list.vadjustment();
             let scroll = adj.as_ref().map(|a| a.value());
-            *ui.chats.borrow_mut() = chats.clone();
-            let objects: Vec<glib::BoxedAnyObject> =
-                chats.iter().cloned().map(glib::BoxedAnyObject::new).collect();
-            ui.chat_model.splice(0, ui.chat_model.n_items(), &objects);
+            let mut model_changed = false;
+            if !same_order {
+                ui.chat_model.splice(0, ui.chat_model.n_items(), &objects);
+                model_changed = true;
+            } else if !changed_rows.is_empty() {
+                for i in changed_rows {
+                    if let Some(obj) = objects.get(i) {
+                        ui.chat_model.splice(i as u32, 1, std::slice::from_ref(obj));
+                    }
+                }
+                model_changed = true;
+            }
+            *ui.chat_objects.borrow_mut() = objects;
             // Keep the open chat highlighted across refreshes.
             let open_pos = ui
                 .open_summary
@@ -182,17 +229,23 @@ impl super::Ui {
                 .and_then(|open| chats.iter().position(|c| c.id == open.id));
             ui.chat_selection_model
                 .set_selected(open_pos.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
-            if let (Some(adj), Some(value)) = (adj, scroll) {
-                adj.set_value(value);
-                // The list re-measures on its next layout, which can clamp
-                // the value first; put it back once that's done.
-                glib::idle_add_local_once(move || adj.set_value(value));
+            if model_changed {
+                if let (Some(adj), Some(value)) = (adj, scroll) {
+                    adj.set_value(value);
+                    // The list re-measures on its next layout, which can clamp
+                    // the value first; put it back once that's done.
+                    glib::idle_add_local_once(move || adj.set_value(value));
+                }
             }
             let rows_ms = rows_started.elapsed().as_millis();
             // When the list is on screen: GTK lays out and paints after this
             // returns, so time the frame that follows (the second tick from
-            // now means the first one's layout and paint are done).
-            {
+            // now means the first one's layout and paint are done). At most one
+            // probe is queued: hidden windows don't tick, and one probe per
+            // refresh accumulated thousands of callbacks that all fired at once
+            // when the window was finally shown.
+            if !ui.chat_paint_pending.replace(true) {
+                let pending = ui.chat_paint_pending.clone();
                 let ticks = std::cell::Cell::new(0u8);
                 let painted_from = std::time::Instant::now();
                 ui.chat_list.add_tick_callback(move |_, _| {
@@ -200,6 +253,7 @@ impl super::Ui {
                     if ticks.get() < 2 {
                         return glib::ControlFlow::Continue;
                     }
+                    pending.set(false);
                     let level = if first_load { log::Level::Info } else { log::Level::Debug };
                     log::log!(
                         level,
@@ -238,6 +292,7 @@ impl super::Ui {
                 withdraw_started.elapsed().as_millis(),
                 crate::since_start_ms()
             );
+            *ui.chats.borrow_mut() = chats;
         });
     }
 

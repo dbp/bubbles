@@ -881,10 +881,13 @@ impl super::Ui {
 
     /// Ack the newest unread inbound message (implicitly marking earlier ones read).
     pub(super) fn maybe_send_read(&self, chat: &ChatSummary) {
-        if !SEND_READ_RECEIPTS {
-            return;
-        }
-        let Some(my_handle) = self_handle(&chat.participants, &self.handles) else {
+        let my_handle = if SEND_READ_RECEIPTS {
+            self_handle(&chat.participants, &self.handles)
+        } else {
+            None
+        };
+        let Some(my_handle) = my_handle else {
+            self.reload_chats(|_| {});
             return;
         };
         let chat_ref = chat_ref_of(chat);
@@ -906,9 +909,10 @@ impl super::Ui {
             move |guid| {
                 if let Some(guid) = guid {
                     backend.send_receipt(&client, &chat_ref, &my_handle, true, guid);
-                    // Something was just marked read; clear its sidebar badge.
-                    ui.reload_chats(|_| {});
                 }
+                // Refresh the sidebar once, after the read state is committed,
+                // whether or not there was anything to ack.
+                ui.reload_chats(|_| {});
             },
         );
     }

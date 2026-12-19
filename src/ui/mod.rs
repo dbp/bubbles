@@ -342,6 +342,10 @@ struct Ui {
     chat_model: gtk::gio::ListStore,
     chat_selection_model: gtk::SingleSelection,
     chats: Rc<RefCell<Vec<ChatSummary>>>,
+    // BoxedAnyObjects currently in `chat_model`, parallel to `chats`. Reused
+    // across refreshes so unchanged rows keep their widget and avatar.
+    chat_objects: Rc<RefCell<Vec<glib::BoxedAnyObject>>>,
+    chat_paint_pending: Rc<Cell<bool>>,
     msg_container: gtk::Box,
     scroller: gtk::ScrolledWindow,
     client: ImClient,
@@ -905,6 +909,8 @@ pub fn enter_messaging(
         chat_model: chat_model.clone(),
         chat_selection_model: chat_selection_model.clone(),
         chats: Rc::new(RefCell::new(Vec::new())),
+        chat_objects: Rc::new(RefCell::new(Vec::new())),
+        chat_paint_pending: Rc::new(Cell::new(false)),
         msg_container: msg_container.clone(),
         scroller: msg_scroller.clone(),
         client: client.clone(),
@@ -2310,7 +2316,6 @@ impl Ui {
     }
 
     fn refresh(&self) {
-        self.reload_chats(|_| {});
         self.process_notifications();
         let open = self.open_summary.borrow().clone();
         if let Some(chat) = open {
@@ -2319,9 +2324,13 @@ impl Ui {
             // land while the window is in the background stay unread, so the user
             // gets the "new messages" divider when they come back.
             if self.focused.get() {
+                // Marking read also refreshes the sidebar, after the DB update,
+                // so the unread badge never flashes on the focused chat.
                 self.maybe_send_read(&chat);
+                return;
             }
         }
+        self.reload_chats(|_| {});
     }
 
 }
