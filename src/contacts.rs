@@ -29,6 +29,83 @@ fn strip_mailto(s: &str) -> String {
     }
 }
 
+enum ParsedQuery {
+    Email(String),
+    Phone(String),
+}
+
+fn parse_query(query: &str) -> Option<ParsedQuery> {
+    let query = query.trim();
+    if let Some(rest) = query.strip_prefix("mailto:") {
+        Some(ParsedQuery::Email(rest.to_lowercase()))
+    } else if let Some(rest) = query.strip_prefix("tel:") {
+        let digits = digits(rest);
+        if digits.is_empty() {
+            None
+        } else {
+            Some(ParsedQuery::Phone(digits))
+        }
+    } else {
+        None
+    }
+}
+
+fn email_eq(query_lower: &str, addr: &str) -> bool {
+    let addr = addr.trim();
+    let addr = addr.strip_prefix("mailto:").unwrap_or(addr);
+    if addr.is_ascii() && query_lower.is_ascii() {
+        addr.eq_ignore_ascii_case(query_lower)
+    } else {
+        addr.to_lowercase() == query_lower
+    }
+}
+
+/// True when either digit string is a suffix of the other. Compares digits
+/// directly from the string ends so phone lookups allocate nothing.
+fn phone_digits_match(addr: &str, query_digits: &str) -> bool {
+    let mut matched = 0usize;
+    let mut complete = true;
+    let mut qi = query_digits.len();
+    for c in addr.chars().rev().filter(|c| c.is_ascii_digit()) {
+        if qi == 0 {
+            complete = false;
+            break;
+        }
+        if query_digits.as_bytes()[qi - 1] != c as u8 {
+            complete = false;
+            break;
+        }
+        qi -= 1;
+        matched += 1;
+    }
+    if complete && matched > 0 {
+        return true;
+    }
+
+    let mut qi = query_digits.len();
+    for c in addr.chars().rev().filter(|c| c.is_ascii_digit()) {
+        if qi == 0 {
+            break;
+        }
+        if query_digits.as_bytes()[qi - 1] != c as u8 {
+            return false;
+        }
+        qi -= 1;
+    }
+    qi == 0
+}
+
+fn contact_matches_parsed(contact: &Contact, parsed: &ParsedQuery) -> bool {
+    match parsed {
+        ParsedQuery::Email(query_email) => contact.addresses.iter().any(|addr| {
+            addr.kind == "email" && email_eq(query_email, &addr.value)
+        }),
+        ParsedQuery::Phone(query_digits) => contact.addresses.iter().any(|addr| {
+            addr.kind == "phone" && phone_digits_match(&addr.value, query_digits)
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -49,43 +126,17 @@ fn strip_mailto(s: &str) -> String {
 ///
 /// A phone query never matches an email address and vice versa.
 pub fn contact_matches_address(contact: &Contact, query: &str) -> bool {
-    let query = query.trim();
-
-    if let Some(rest) = query.strip_prefix("mailto:") {
-        // Email query: case-insensitive exact match
-        let query_email = rest.to_lowercase();
-        contact.addresses.iter().any(|addr| {
-            if addr.kind != "email" {
-                return false;
-            }
-            let addr_email = strip_mailto(&addr.value);
-            query_email == addr_email
-        })
-    } else if let Some(rest) = query.strip_prefix("tel:") {
-        // Phone query: digits-suffix tolerant match
-        let query_digits = digits(rest);
-        if query_digits.is_empty() {
-            return false;
-        }
-        contact.addresses.iter().any(|addr| {
-            if addr.kind != "phone" {
-                return false;
-            }
-            let addr_digits = digits(&addr.value);
-            if addr_digits.is_empty() {
-                return false;
-            }
-            addr_digits.ends_with(&query_digits) || query_digits.ends_with(&addr_digits)
-        })
-    } else {
-        false
+    match parse_query(query) {
+        Some(parsed) => contact_matches_parsed(contact, &parsed),
+        None => false,
     }
 }
 
 /// Return a reference to the **first** contact in slice order for which
 /// `contact_matches_address` is true, or `None`.
 pub fn find_contact<'a>(contacts: &'a [Contact], query: &str) -> Option<&'a Contact> {
-    contacts.iter().find(|c| contact_matches_address(c, query))
+    let parsed = parse_query(query)?;
+    contacts.iter().find(|c| contact_matches_parsed(c, &parsed))
 }
 
 /// Free-text autocomplete search over contacts.
@@ -357,10 +408,7 @@ impl ContactSource for CombinedContactSource {
 #[allow(dead_code)]
 pub async fn refresh_cache(source: &dyn ContactSource, store: &Store) -> anyhow::Result<()> {
     let contacts = source.fetch_all().await?;
-    store.clear_contacts().await?;
-    for contact in contacts {
-        store.upsert_contact(contact).await?;
-    }
+    store.replace_contacts(contacts).await?;
     Ok(())
 }
 
@@ -373,10 +421,7 @@ pub async fn refresh_and_collect(
     store: &Store,
 ) -> anyhow::Result<Vec<Contact>> {
     let contacts = source.fetch_all().await?;
-    store.clear_contacts().await?;
-    for c in &contacts {
-        store.upsert_contact(c.clone()).await?;
-    }
+    store.replace_contacts(contacts.clone()).await?;
     Ok(contacts)
 }
 
