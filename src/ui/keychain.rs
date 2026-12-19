@@ -268,11 +268,19 @@ pub fn build_bottle_aware_prompt_closure(
 /// Apple ID entry. Returns the dialog plus its two entries so the caller can
 /// read them in the response handler.
 ///
-/// This is the light-weight alternative to Sign Out: it only re-runs the
-/// Apple ID password login and rewrites the saved credentials, keeping the
-/// hardware pairing and the iMessage registration.
+/// This is the light-weight alternative to Sign Out: it re-runs the Apple ID
+/// login and, if Apple asks for 2FA, continues to the verification-code step,
+/// keeping the hardware pairing and the iMessage registration.
+#[allow(dead_code)]
 pub fn build_reauth_dialog(
     username: Option<&str>,
+) -> (adw::AlertDialog, gtk::Entry, gtk::PasswordEntry) {
+    build_reauth_password_dialog(username, None)
+}
+
+fn build_reauth_password_dialog(
+    username: Option<&str>,
+    error: Option<&str>,
 ) -> (adw::AlertDialog, gtk::Entry, gtk::PasswordEntry) {
     let dialog = adw::AlertDialog::new(
         Some("Re-enter Apple ID Password"),
@@ -301,6 +309,13 @@ pub fn build_reauth_dialog(
 
     box_.append(&user_entry);
     box_.append(&pass_entry);
+    if let Some(error) = error {
+        let label = gtk::Label::new(Some(error));
+        label.set_halign(gtk::Align::Start);
+        label.set_wrap(true);
+        label.add_css_class("error");
+        box_.append(&label);
+    }
 
     dialog.set_extra_child(Some(&box_));
     dialog.add_responses(&[("cancel", "Cancel"), ("suggested", "Sign In")]);
@@ -311,10 +326,268 @@ pub fn build_reauth_dialog(
     (dialog, user_entry, pass_entry)
 }
 
-/// Present the re-auth dialog and, on submit, run
-/// [`crate::protocol::Backend::reauth_with_password`] on the tokio runtime.
-/// Progress and the outcome are written to `status_label`. Must be called on
-/// the GTK main thread.
+fn build_reauth_code_dialog(
+    step: &crate::protocol::ReverifyStep,
+    error: Option<&str>,
+) -> (adw::AlertDialog, gtk::Entry) {
+    let (title, body) = match step {
+        crate::protocol::ReverifyStep::NeedsDeviceCode => (
+            "Verify Apple ID",
+            "Enter the verification code Apple sent to your trusted devices.",
+        ),
+        crate::protocol::ReverifyStep::NeedsSmsCode => (
+            "Verify Apple ID",
+            "Enter the verification code Apple sent by SMS.",
+        ),
+        crate::protocol::ReverifyStep::SignedIn => (
+            "Verify Apple ID",
+            "Enter the verification code Apple sent.",
+        ),
+    };
+    let dialog = adw::AlertDialog::new(Some(title), Some(body));
+
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    let code_entry = gtk::Entry::builder()
+        .placeholder_text("Verification Code")
+        .activates_default(true)
+        .build();
+    box_.append(&code_entry);
+    if let Some(error) = error {
+        let label = gtk::Label::new(Some(error));
+        label.set_halign(gtk::Align::Start);
+        label.set_wrap(true);
+        label.add_css_class("error");
+        box_.append(&label);
+    }
+
+    dialog.set_extra_child(Some(&box_));
+    dialog.add_responses(&[("cancel", "Cancel"), ("suggested", "Verify")]);
+    dialog.set_response_appearance("suggested", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("suggested"));
+    dialog.set_close_response("cancel");
+
+    (dialog, code_entry)
+}
+
+fn present_reauth_password_step(
+    backend: std::sync::Arc<dyn crate::protocol::Backend>,
+    set_status: std::rc::Rc<dyn Fn(&str)>,
+    on_success: std::rc::Rc<dyn Fn()>,
+    username: Option<String>,
+    error: Option<String>,
+) {
+    let (dialog, user_entry, pass_entry) =
+        build_reauth_password_dialog(username.as_deref(), error.as_deref());
+    let username_for_fallback = username.clone();
+    let backend_click = backend.clone();
+    let set_status_click = set_status.clone();
+    let on_success_click = on_success.clone();
+    dialog.connect_response(None, move |_, response_id| {
+        if response_id != "suggested" {
+            backend_click.reverify_cancel();
+            set_status_click("Sign-in cancelled");
+            return;
+        }
+        let username = user_entry.text().to_string();
+        let password = pass_entry.text().to_string();
+        if username.is_empty() || password.is_empty() {
+            set_status_click("Enter both your Apple ID and password");
+            present_reauth_password_step(
+                backend_click.clone(),
+                set_status_click.clone(),
+                on_success_click.clone(),
+                Some(username),
+                Some("Enter both your Apple ID and password".to_string()),
+            );
+            return;
+        }
+        set_status_click("Signing in…");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let backend_task = backend_click.clone();
+        let username_task = username.clone();
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(
+                backend_task
+                    .reverify_with_password(&username_task, &password)
+                    .await,
+            );
+        });
+        let backend_next = backend_click.clone();
+        let set_status_next = set_status_click.clone();
+        let on_success_next = on_success_click.clone();
+        let username_fallback = username_for_fallback
+            .clone()
+            .unwrap_or_else(|| username.clone());
+        glib::spawn_future_local(async move {
+            match rx.await {
+                Ok(Ok(crate::protocol::ReverifyStep::SignedIn)) => {
+                    log::info!("reauth: signed in; saved credentials and session");
+                    set_status_next("Signed in. Saved credentials updated; try Sync Now again.");
+                    on_success_next();
+                }
+                Ok(Ok(step @ (crate::protocol::ReverifyStep::NeedsDeviceCode
+                | crate::protocol::ReverifyStep::NeedsSmsCode))) => {
+                    let message = match step {
+                        crate::protocol::ReverifyStep::NeedsDeviceCode => {
+                            "Enter the verification code sent to your trusted devices"
+                        }
+                        _ => "Enter the verification code sent by SMS",
+                    };
+                    set_status_next(message);
+                    present_reauth_code_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        step,
+                        Some(username_fallback),
+                        None,
+                    );
+                }
+                Ok(Err(e)) => {
+                    log::error!("reauth: {e}");
+                    let message = format!("Sign-in failed: {e}");
+                    set_status_next(&message);
+                    present_reauth_password_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        Some(username_fallback),
+                        Some(message),
+                    );
+                }
+                Err(_) => {
+                    let message = "Sign-in failed".to_string();
+                    set_status_next(&message);
+                    present_reauth_password_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        Some(username_fallback),
+                        Some(message),
+                    );
+                }
+            }
+        });
+    });
+    dialog.present(None::<&gtk::Window>);
+}
+
+fn present_reauth_code_step(
+    backend: std::sync::Arc<dyn crate::protocol::Backend>,
+    set_status: std::rc::Rc<dyn Fn(&str)>,
+    on_success: std::rc::Rc<dyn Fn()>,
+    step: crate::protocol::ReverifyStep,
+    username: Option<String>,
+    error: Option<String>,
+) {
+    let (dialog, code_entry) = build_reauth_code_dialog(&step, error.as_deref());
+    let backend_click = backend.clone();
+    let set_status_click = set_status.clone();
+    let on_success_click = on_success.clone();
+    let step_click = step.clone();
+    dialog.connect_response(None, move |_, response_id| {
+        if response_id != "suggested" {
+            backend_click.reverify_cancel();
+            set_status_click("Sign-in cancelled");
+            return;
+        }
+        let code = code_entry.text().trim().to_string();
+        if code.is_empty() {
+            set_status_click("Enter the verification code");
+            present_reauth_code_step(
+                backend_click.clone(),
+                set_status_click.clone(),
+                on_success_click.clone(),
+                step_click.clone(),
+                username.clone(),
+                Some("Enter the verification code".to_string()),
+            );
+            return;
+        }
+        set_status_click("Verifying…");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let backend_task = backend_click.clone();
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(backend_task.reverify_submit_code(code).await);
+        });
+        let backend_next = backend_click.clone();
+        let set_status_next = set_status_click.clone();
+        let on_success_next = on_success_click.clone();
+        let step_next = step_click.clone();
+        let username_next = username.clone();
+        glib::spawn_future_local(async move {
+            match rx.await {
+                Ok(Ok(crate::protocol::ReverifyStep::SignedIn)) => {
+                    log::info!("reauth: verification complete; signed in");
+                    set_status_next("Signed in. Saved credentials updated; try Sync Now again.");
+                    on_success_next();
+                }
+                Ok(Ok(next_step @ (crate::protocol::ReverifyStep::NeedsDeviceCode
+                | crate::protocol::ReverifyStep::NeedsSmsCode))) => {
+                    let message = match next_step {
+                        crate::protocol::ReverifyStep::NeedsDeviceCode => {
+                            "Enter the verification code sent to your trusted devices"
+                        }
+                        _ => "Enter the verification code sent by SMS",
+                    };
+                    set_status_next(message);
+                    present_reauth_code_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        next_step,
+                        username_next,
+                        None,
+                    );
+                }
+                Ok(Err(e)) => {
+                    log::error!("reauth: verification failed: {e}");
+                    let message = format!("Verification failed: {e}");
+                    set_status_next(&message);
+                    if e.to_ascii_lowercase().contains("re-enter your password") {
+                        present_reauth_password_step(
+                            backend_next,
+                            set_status_next,
+                            on_success_next,
+                            username_next,
+                            Some(message),
+                        );
+                    } else {
+                        present_reauth_code_step(
+                            backend_next,
+                            set_status_next,
+                            on_success_next,
+                            step_next,
+                            username_next,
+                            Some(message),
+                        );
+                    }
+                }
+                Err(_) => {
+                    let message = "Verification failed".to_string();
+                    set_status_next(&message);
+                    present_reauth_code_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        step_next,
+                        username_next,
+                        Some(message),
+                    );
+                }
+            }
+        });
+    });
+    dialog.present(None::<&gtk::Window>);
+}
+
+/// Present the re-auth dialog and, on submit, run the in-app
+/// re-verification flow on the tokio runtime. Progress and the outcome are
+/// written to `status_label`. Must be called on the GTK main thread.
+#[allow(dead_code)]
 pub fn present_reauth_dialog(
     backend: std::sync::Arc<dyn crate::protocol::Backend>,
     status_label: gtk::Label,
@@ -324,16 +597,15 @@ pub fn present_reauth_dialog(
 
 /// [`present_reauth_dialog`] with callbacks instead of a label: `set_status`
 /// receives every progress/outcome line, and `on_success` runs once Apple
-/// accepted the password and the saved credentials were rewritten. Must be
-/// called on the GTK main thread.
+/// accepted the credentials and the saved credentials/session were rewritten.
+/// Must be called on the GTK main thread.
 pub fn present_reauth_dialog_with(
     backend: std::sync::Arc<dyn crate::protocol::Backend>,
     set_status: impl Fn(&str) + 'static,
     on_success: impl Fn() + 'static,
 ) {
-    use std::rc::Rc;
-    let set_status: Rc<dyn Fn(&str)> = Rc::new(set_status);
-    let on_success: Rc<dyn Fn()> = Rc::new(on_success);
+    let set_status: std::rc::Rc<dyn Fn(&str)> = std::rc::Rc::new(set_status);
+    let on_success: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_success);
 
     // The saved username comes from a file, so read it on the tokio side and
     // only build the dialog once it is known.
@@ -346,41 +618,7 @@ pub fn present_reauth_dialog_with(
     }
     glib::spawn_future_local(async move {
         let username = rx.await.ok().flatten();
-        let (dialog, user_entry, pass_entry) = build_reauth_dialog(username.as_deref());
-        dialog.connect_response(None, move |_, response_id| {
-            if response_id != "suggested" {
-                return;
-            }
-            let username = user_entry.text().to_string();
-            let password = pass_entry.text().to_string();
-            if username.is_empty() || password.is_empty() {
-                set_status("Enter both your Apple ID and password");
-                return;
-            }
-            set_status("Signing in…");
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let backend = backend.clone();
-            crate::runtime::runtime().spawn(async move {
-                let _ = tx.send(backend.reauth_with_password(&username, &password).await);
-            });
-            let set_status = set_status.clone();
-            let on_success = on_success.clone();
-            glib::spawn_future_local(async move {
-                match rx.await {
-                    Ok(Ok(msg)) => {
-                        log::info!("reauth: {msg}");
-                        set_status(&msg);
-                        on_success();
-                    }
-                    Ok(Err(e)) => {
-                        log::error!("reauth: {e}");
-                        set_status(&format!("Sign-in failed: {e}"));
-                    }
-                    Err(_) => set_status("Sign-in failed"),
-                }
-            });
-        });
-        dialog.present(None::<&gtk::Window>);
+        present_reauth_password_step(backend, set_status, on_success, username, None);
     });
 }
 

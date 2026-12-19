@@ -64,6 +64,23 @@ struct CircleHandle {
     idms: Arc<IdmsAuthListener>,
 }
 
+/// Stage of an in-app Apple ID re-verification waiting for the user's code.
+enum ReverifyStage {
+    Device(Box<CircleHandle>),
+    Sms(RpVerifyBody),
+}
+
+/// Pending re-verification state. The password has been accepted and Apple
+/// is waiting for a trusted-device or SMS code. Held behind a tokio Mutex so
+/// submitting a code can take the stage, perform network I/O, and put it
+/// back on failure without holding a std lock across await.
+struct PendingReverify {
+    account: AppleAcct,
+    conn: Arc<BufferedApsConn>,
+    idms: Arc<IdmsAuthListener>,
+    stage: ReverifyStage,
+}
+
 pub struct RustpushBackend {
     state_path: String,
     /// In-memory AppleAccount handle; used by `sync_missed_messages` to build
@@ -71,6 +88,12 @@ pub struct RustpushBackend {
     /// Populated after a successful login (via `try_auth`).
     /// Not persisted across launches.
     account: StdMutex<Option<AppleAcct>>,
+    /// True when the in-memory account came from the persisted session file
+    /// rather than a fresh password login. Used to clear the session and
+    /// surface re-verification if Apple rejects it during sync.
+    session_restored: StdMutex<bool>,
+    /// Pending in-app re-verification, if any.
+    pending_reverify: Mutex<Option<PendingReverify>>,
     /// In-memory anisette client handle; used by `sync_missed_messages`.
     /// Populated after `make_anisette` is called.
     anisette: StdMutex<Option<Anis>>,
@@ -123,6 +146,8 @@ impl RustpushBackend {
         Self {
             state_path: state_path.into(),
             account: StdMutex::new(None),
+            session_restored: StdMutex::new(false),
+            pending_reverify: Mutex::new(None),
             anisette: StdMutex::new(None),
             config: StdMutex::new(None),
             conn: StdMutex::new(None),
@@ -174,13 +199,17 @@ impl RustpushBackend {
             }
         };
 
-        // Check that gsa.plist exists before attempting reconstruction.
+        // Check that credentials or a persisted session exist before attempting reconstruction.
         let state_dir = std::path::PathBuf::from(&self.state_path);
         let gsa_path = state_dir.join("gsa.plist");
-        if !gsa_path.exists() {
-            log::warn!("reconstruct_account: no gsa.plist at {}", gsa_path.display());
+        let has_session = api::has_account_session(&self.state_path);
+        if !gsa_path.exists() && !has_session {
+            log::warn!(
+                "reconstruct_account: no gsa.plist or persisted session at {}",
+                state_dir.display()
+            );
             return Err(format!(
-                "{APPLE_LOGIN_FAILED_PREFIX}: no saved Apple ID credentials ({} is missing)",
+                "{APPLE_LOGIN_FAILED_PREFIX}: no saved Apple ID credentials or session ({} is missing)",
                 gsa_path.display()
             ));
         }
@@ -228,58 +257,128 @@ impl RustpushBackend {
         // to recreate and may be reusable.
         *self.anisette.lock().unwrap() = Some(anisette.clone());
 
-        // Call try_auth with creds: None — reads gsa.plist and decrypts the
-        // password via GSAConfig::get_password() (uses the AES keystore
-        // initialized at boot in do_first_time_init, no idms needed).
-        match api::try_auth(
-            self.state_path.clone(),
+        // Prefer the persisted authenticated session (keeps Apple from asking
+        // for 2FA on every launch). If it is missing or its tokens expired,
+        // fall back to replaying the saved password from gsa.plist.
+        let restored = match api::restore_account_session(
+            &self.state_path,
             &config,
             inner,
             &anisette,
-            None,  // <- key: None means "reconstruct from gsa.plist"
-        ).await {
-            Ok((account, login_state)) => {
-                if !matches!(login_state, RpLoginState::LoggedIn) {
-                    // Apple accepted the password but wants an interactive
-                    // step (2FA, extra verification). Nothing below works
-                    // without a PET, so report it instead of letting
-                    // do_login fail with an opaque "No pet!".
-                    let state = map_state(login_state);
-                    log::warn!(
-                        "reconstruct_account: Apple ID login needs interactive verification: {state:?}"
-                    );
-                    record_sync_error(&state_dir);
-                    return Err(format!(
-                        "{APPLE_LOGIN_FAILED_PREFIX}: Apple requires additional verification \
-                         ({state:?}); sign out and sign in again to complete it"
-                    ));
-                }
-                log::info!("reconstruct_account: successfully reconstructed AppleAccount");
-                // Clear any previous sync error — a successful reconstruction
-                // means the backoff should be reset.
-                if let Err(e) = crate::sync::clear_last_sync_error(
-                    &state_dir.join(crate::sync::LAST_SYNC_ERROR_FILENAME),
-                ) {
-                    log::warn!("clear_last_sync_error failed: {e}");
-                }
-                *self.account.lock().unwrap() = Some(account);
-                Ok(())
-            }
+        )
+        .await
+        {
+            Ok(account) => account,
             Err(e) => {
-                log::warn!("reconstruct_account: try_auth failed: {e:?}");
-                // Anisette is still set; account is not. Subsequent attempts
-                // can reuse the anisette.
-                //
-                // The backoff is there so a password Apple rejects is not
-                // retried for a day. A login that never reached Apple (no
-                // network yet after resume, a DNS blip) is no reason to stop
-                // automatic syncs; the next one simply tries again.
-                if login_failure_needs_backoff(&format!("{e:?}")) {
-                    record_sync_error(&state_dir);
-                }
-                Err(format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))
+                log::warn!("reconstruct_account: restore_account_session failed: {e:#}");
+                None
             }
+        };
+
+        let (account, login_state, from_session) = if let Some(account) = restored {
+            log::info!("reconstruct_account: restored persisted Apple ID session");
+            (account, RpLoginState::LoggedIn, true)
+        } else {
+            if !gsa_path.exists() {
+                log::warn!("reconstruct_account: no gsa.plist at {}", gsa_path.display());
+                return Err(format!(
+                    "{APPLE_LOGIN_FAILED_PREFIX}: no saved Apple ID credentials ({} is missing)",
+                    gsa_path.display()
+                ));
+            }
+            match api::try_auth(
+                self.state_path.clone(),
+                &config,
+                inner,
+                &anisette,
+                None,  // <- key: None means "reconstruct from gsa.plist"
+            )
+            .await
+            {
+                Ok((account, login_state)) => (account, login_state, false),
+                Err(e) => {
+                    log::warn!("reconstruct_account: try_auth failed: {e:?}");
+                    // Anisette is still set; account is not. Subsequent attempts
+                    // can reuse the anisette.
+                    //
+                    // The backoff is there so a password Apple rejects is not
+                    // retried for a day. A login that never reached Apple (no
+                    // network yet after resume, a DNS blip) is no reason to stop
+                    // automatic syncs; the next one simply tries again.
+                    if login_failure_needs_backoff(&format!("{e:?}")) {
+                        record_sync_error(&state_dir);
+                    }
+                    return Err(format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"));
+                }
+            }
+        };
+
+        if !matches!(login_state, RpLoginState::LoggedIn) {
+            // Apple accepted the password but wants an interactive step
+            // (2FA, extra verification). Nothing below works without a PET,
+            // so report it instead of letting do_login fail with an opaque
+            // "No pet!".
+            let state = map_state(login_state);
+            log::warn!(
+                "reconstruct_account: Apple ID login needs interactive verification: {state:?}"
+            );
+            record_sync_error(&state_dir);
+            return Err(format!(
+                "{APPLE_LOGIN_FAILED_PREFIX}: Apple requires additional verification \
+                 ({state:?}); re-enter your Apple ID password to complete it"
+            ));
         }
+
+        log::info!("reconstruct_account: successfully reconstructed AppleAccount");
+        // Clear any previous sync error — a successful reconstruction
+        // means the backoff should be reset.
+        if let Err(e) = crate::sync::clear_last_sync_error(
+            &state_dir.join(crate::sync::LAST_SYNC_ERROR_FILENAME),
+        ) {
+            log::warn!("clear_last_sync_error failed: {e}");
+        }
+        *self.account.lock().unwrap() = Some(account);
+        *self.session_restored.lock().unwrap() = from_session;
+        Ok(())
+    }
+
+    /// Start a fresh trusted-device circle session and subscribe to its push
+    /// watcher before sending the verification request, so the response push
+    /// cannot be missed.
+    async fn start_device_reverify(
+        account: &AppleAcct,
+        conn: &Arc<BufferedApsConn>,
+        idms: &Arc<IdmsAuthListener>,
+    ) -> anyhow::Result<CircleHandle> {
+        let watcher = api::subscribe_conn(conn);
+        let (session, _state, _sid) = api::send_2fa_to_devices(account, conn.inner()).await?;
+        Ok(CircleHandle {
+            inner: Mutex::new((session, watcher)),
+            idms: idms.clone(),
+        })
+    }
+
+    /// Finish a successful re-verification: save credentials and the account
+    /// session, make the account available to sync, and clear the backoff.
+    /// Deliberately does not run `do_login`, which would mint a new IDS auth
+    /// cert and invalidate the registration currently in use.
+    async fn finish_reverify(&self, account: &AppleAcct) -> std::result::Result<ReverifyStep, String> {
+        api::save_gsa_credentials(&self.state_path, account)
+            .await
+            .map_err(|e| {
+                format!("Apple accepted the password, but saving the credentials failed: {e:#}")
+            })?;
+        *self.account.lock().unwrap() = Some(account.clone());
+        *self.session_restored.lock().unwrap() = false;
+        let state_dir = std::path::PathBuf::from(&self.state_path);
+        if let Err(e) = crate::sync::clear_last_sync_error(
+            &state_dir.join(crate::sync::LAST_SYNC_ERROR_FILENAME),
+        ) {
+            log::warn!("clear_last_sync_error failed: {e}");
+        }
+        let username = account.lock().await.username.clone().unwrap_or_default();
+        log::info!("reverify: signed in as {username}; saved credentials and session");
+        Ok(ReverifyStep::SignedIn)
     }
 }
 
@@ -639,6 +738,17 @@ fn registration_is_healthy(imclient: &Arc<IMClient>) -> bool {
 /// request never got through.
 fn login_failure_needs_backoff(error: &str) -> bool {
     !crate::sync::is_connectivity_error(error)
+}
+
+/// Whether a sync error string means Apple rejected the account tokens of a
+/// restored session (as opposed to a transient network or CloudKit problem).
+fn sync_error_means_session_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("token missing")
+        || lower.contains("failed to authenticate")
+        || lower.contains("authentication error")
+        || (lower.contains("delegate") && lower.contains("login failed"))
+        || lower.contains("trusted phone number")
 }
 
 /// Stamp `last_sync_error` with "now" so the automatic launch/wake sync backs
@@ -2124,6 +2234,33 @@ impl Backend for RustpushBackend {
                 result.skipped_by_type
             );
         }
+        // If Apple rejected the account tokens during sync, drop the saved
+        // session so the next attempt cannot keep replaying stale tokens, and
+        // make the failure look like an Apple ID login failure so the UI
+        // offers the re-verify dialog. Otherwise persist any tokens refreshed
+        // during this sync.
+        let auth_rejected = result
+            .error
+            .as_deref()
+            .is_some_and(sync_error_means_session_rejected);
+        if auth_rejected {
+            let reason = result.error.clone().unwrap_or_default();
+            let was_restored = *self.session_restored.lock().unwrap();
+            log::warn!(
+                "sync: Apple rejected account tokens (restored_session={was_restored}: {reason}); clearing session and requiring re-verification"
+            );
+            api::clear_account_session(&self.state_path);
+            *self.account.lock().unwrap() = None;
+            *self.session_restored.lock().unwrap() = false;
+            result.error = Some(format!(
+                "{APPLE_LOGIN_FAILED_PREFIX}: Apple rejected the saved Apple session; re-enter your Apple ID password to verify again ({reason})"
+            ));
+        } else {
+            api::save_account_session(&self.state_path, &account).await;
+            if result.error.is_none() {
+                *self.session_restored.lock().unwrap() = false;
+            }
+        }
         // The catch-up gate counts from the last clean sync, so a launch or
         // wake right after one does not sign in to iCloud again. Stamped with
         // the start time: a change made while this run was paging may not be
@@ -2315,11 +2452,11 @@ impl Backend for RustpushBackend {
         self.heal_6005(&imclient).await
     }
 
-    async fn reauth_with_password(
+    async fn reverify_with_password(
         &self,
         username: &str,
         password: &str,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<ReverifyStep, String> {
         let conn = self
             .conn
             .lock()
@@ -2334,6 +2471,10 @@ impl Backend for RustpushBackend {
             .ok_or_else(|| "no OS config stored for this session".to_string())?;
         let anisette = api::make_anisette(self.state_path.clone(), &config, conn.inner()).await;
         *self.anisette.lock().unwrap() = Some(anisette.clone());
+        let idms = api::make_idms(&conn).await;
+
+        // Starting over with a password abandons any earlier pending code step.
+        *self.pending_reverify.lock().await = None;
 
         let (account, state) = api::reauth(
             self.state_path.clone(),
@@ -2347,32 +2488,162 @@ impl Backend for RustpushBackend {
         .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?;
 
         match state {
-            RpLoginState::LoggedIn => {
-                // Save the accepted credentials only. Minting a new IDS auth
-                // cert here would invalidate the registration in use; if the
-                // registration needs one, the heal mints and applies it.
-                api::save_gsa_credentials(&self.state_path, &account)
+            RpLoginState::LoggedIn => self.finish_reverify(&account).await,
+            RpLoginState::NeedsDevice2FA => {
+                let handle = Self::start_device_reverify(&account, &conn, &idms)
                     .await
                     .map_err(|e| {
-                        format!("Apple accepted the password, but saving the credentials failed: {e:#}")
+                        format!(
+                            "{APPLE_LOGIN_FAILED_PREFIX}: could not start device verification: {e:#}"
+                        )
                     })?;
-                *self.account.lock().unwrap() = Some(account);
-                let state_dir = std::path::PathBuf::from(&self.state_path);
-                if let Err(e) = crate::sync::clear_last_sync_error(
-                    &state_dir.join(crate::sync::LAST_SYNC_ERROR_FILENAME),
-                ) {
-                    log::warn!("clear_last_sync_error failed: {e}");
-                }
-                log::info!("reauth_with_password: signed in as {username}; saved credentials rewritten");
-                Ok("Signed in. Saved credentials updated; try Sync Now again.".to_string())
+                *self.pending_reverify.lock().await = Some(PendingReverify {
+                    account,
+                    conn,
+                    idms,
+                    stage: ReverifyStage::Device(Box::new(handle)),
+                });
+                Ok(ReverifyStep::NeedsDeviceCode)
+            }
+            RpLoginState::NeedsSMS2FA | RpLoginState::NeedsSMS2FAVerification(_) => {
+                let (phones, maybe_state) = api::get_2fa_sms_opts(&account)
+                    .await
+                    .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?;
+                let body = match maybe_state {
+                    Some(RpLoginState::NeedsSMS2FAVerification(body)) => body,
+                    Some(other) => {
+                        return Err(format!(
+                            "Apple returned an unexpected SMS verification state: {:?}",
+                            map_state(other)
+                        ));
+                    }
+                    None => {
+                        let phone_id = phones
+                            .first()
+                            .map(|p| p.id)
+                            .ok_or_else(|| {
+                                "no trusted phone numbers for SMS verification".to_string()
+                            })?;
+                        match api::send_2fa_sms(None, &account, phone_id)
+                            .await
+                            .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?
+                        {
+                            RpLoginState::NeedsSMS2FAVerification(body) => body,
+                            other => {
+                                return Err(format!(
+                                    "Apple returned an unexpected SMS verification state: {:?}",
+                                    map_state(other)
+                                ));
+                            }
+                        }
+                    }
+                };
+                *self.pending_reverify.lock().await = Some(PendingReverify {
+                    account,
+                    conn,
+                    idms,
+                    stage: ReverifyStage::Sms(body),
+                });
+                Ok(ReverifyStep::NeedsSmsCode)
             }
             other => {
-                let state = map_state(other);
-                log::warn!("reauth_with_password: Apple requires interactive verification: {state:?}");
+                let mapped = map_state(other);
+                log::warn!("reverify_with_password: unexpected Apple login state: {mapped:?}");
                 Err(format!(
-                    "Apple accepted the password but requires additional verification \
-                     ({state:?}). Sign out and sign in again to complete it."
+                    "Apple returned an unexpected verification state: {mapped:?}"
                 ))
+            }
+        }
+    }
+
+    async fn reverify_submit_code(
+        &self,
+        code: String,
+    ) -> std::result::Result<ReverifyStep, String> {
+        let mut guard = self.pending_reverify.lock().await;
+        let Some(mut pending) = guard.take() else {
+            return Err(
+                "no verification is in progress; re-enter your password to try again".to_string(),
+            );
+        };
+        drop(guard);
+
+        let account = pending.account.clone();
+        match pending.stage {
+            ReverifyStage::Device(handle) => {
+                let mut inner = handle.inner.lock().await;
+                let (session, watcher) = &mut *inner;
+                let result = api::verify_2fa_code(session, watcher, &handle.idms, code).await;
+                drop(inner);
+                match result {
+                    Ok(RpLoginState::LoggedIn) => self.finish_reverify(&account).await,
+                    Ok(state) => Err(format!(
+                        "Apple did not complete verification ({:?}); re-enter your password to try again",
+                        map_state(state)
+                    )),
+                    Err(e) => {
+                        log::warn!("reverify: device verification failed: {e:?}");
+                        // The circle session cannot be reused after a failed
+                        // code; start a fresh one so the next attempt does not
+                        // silently retry against a half-used session.
+                        match Self::start_device_reverify(&account, &pending.conn, &pending.idms)
+                            .await
+                        {
+                            Ok(new_handle) => {
+                                pending.stage =
+                                    ReverifyStage::Device(Box::new(new_handle));
+                                *self.pending_reverify.lock().await = Some(pending);
+                                Err(format!(
+                                    "{e}. A new verification code was sent to your devices; try again."
+                                ))
+                            }
+                            Err(restart_err) => {
+                                log::warn!(
+                                    "reverify: restarting device verification failed: {restart_err:?}"
+                                );
+                                Err(format!(
+                                    "{e}. Could not restart verification; re-enter your password to try again ({restart_err:#})."
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+            ReverifyStage::Sms(body) => {
+                match api::verify_2fa_sms_code(&account, &body, code).await {
+                    Ok(RpLoginState::LoggedIn) => self.finish_reverify(&account).await,
+                    Ok(state) => {
+                        pending.stage = ReverifyStage::Sms(body);
+                        *self.pending_reverify.lock().await = Some(pending);
+                        Err(format!(
+                            "Apple did not complete verification ({:?}); try again.",
+                            map_state(state)
+                        ))
+                    }
+                    Err(e) => {
+                        log::warn!("reverify: SMS verification failed: {e:?}");
+                        pending.stage = ReverifyStage::Sms(body);
+                        *self.pending_reverify.lock().await = Some(pending);
+                        Err(format!("{e}"))
+                    }
+                }
+            }
+        }
+    }
+
+    fn reverify_cancel(&self) {
+        if let Ok(mut guard) = self.pending_reverify.try_lock() {
+            if let Some(PendingReverify {
+                stage: ReverifyStage::Device(handle),
+                ..
+            }) = guard.take()
+            {
+                crate::runtime::runtime().spawn(async move {
+                    let inner = handle.inner.lock().await;
+                    if let Err(e) = inner.0.cancel().await {
+                        log::warn!("reverify cancel failed: {e:?}");
+                    }
+                });
             }
         }
     }
@@ -6585,5 +6856,38 @@ mod launch_6005_retry_guard_tests {
              retry-now (it is the success state; the watcher should pass it \
              straight to the UI as RegistrationStatus::Registered)"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_rejection_tests {
+    use super::sync_error_means_session_rejected;
+
+    #[test]
+    fn auth_errors_are_classified_as_rejected_session() {
+        assert!(sync_error_means_session_rejected("Token missing"));
+        assert!(sync_error_means_session_rejected(
+            "Failed to authenticate. Try logging in to account.apple.com"
+        ));
+        assert!(sync_error_means_session_rejected(
+            "Authentication error error: Dictionary(...)"
+        ));
+        assert!(sync_error_means_session_rejected(
+            "Delegate MobileMe login failed status 401 error UNAUTHORIZED"
+        ));
+        assert!(sync_error_means_session_rejected(
+            "You need to add a trusted phone number to your Apple Account"
+        ));
+    }
+
+    #[test]
+    fn transient_errors_are_not_classified_as_rejected_session() {
+        assert!(!sync_error_means_session_rejected(
+            "HTTP error: error sending request for url"
+        ));
+        assert!(!sync_error_means_session_rejected(
+            "Connection reset by peer"
+        ));
+        assert!(!sync_error_means_session_rejected("Timed Out!"));
     }
 }

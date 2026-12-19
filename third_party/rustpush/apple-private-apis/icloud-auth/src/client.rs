@@ -94,6 +94,24 @@ pub struct FetchedToken {
     expiration: SystemTime,
 }
 
+/// Serializable snapshot of the tokens and identifiers an authenticated
+/// [`AppleAccount`] needs to keep working across launches without replaying
+/// the password login. Expirations are stored as milliseconds since the Unix
+/// epoch so the file format does not depend on plist date encoding.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct SessionToken {
+    pub token: String,
+    pub expiration_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct AccountSession {
+    pub username: Option<String>,
+    pub spd: Option<plist::Dictionary>,
+    pub hashed_password: Option<Vec<u8>>,
+    pub tokens: HashMap<String, SessionToken>,
+}
+
 pub struct AppleAccount<T: AnisetteProvider> {
     //TODO: move this to omnisette
     pub anisette: ArcAnisetteClient<T>,
@@ -326,6 +344,73 @@ impl<T: AnisetteProvider> AppleAccount<T> {
 
     pub fn get_pet(&self) -> Option<String> {
         self.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
+    }
+
+    /// Snapshot everything needed to restore this account later. Tokens keep
+    /// their absolute expirations so a restored account does not treat stale
+    /// tokens as fresh.
+    pub fn export_session(&self) -> AccountSession {
+        let tokens = self
+            .tokens
+            .iter()
+            .map(|(name, token)| {
+                let expiration_ms = token
+                    .expiration
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                (
+                    name.clone(),
+                    SessionToken {
+                        token: token.token.clone(),
+                        expiration_ms,
+                    },
+                )
+            })
+            .collect();
+        AccountSession {
+            username: self.username.clone(),
+            spd: self.spd.clone(),
+            hashed_password: self.hashed_password.clone(),
+            tokens,
+        }
+    }
+
+    /// Replace this account's identifiers and tokens with a previously
+    /// exported [`AccountSession`]. Does not validate anything; callers must
+    /// check [`Self::has_valid_token`] before treating the account as usable.
+    pub fn import_session(&mut self, session: &AccountSession) {
+        self.username = session.username.clone();
+        self.spd = session.spd.clone();
+        self.hashed_password = session.hashed_password.clone();
+        self.tokens = session
+            .tokens
+            .iter()
+            .map(|(name, token)| {
+                let expiration = if token.expiration_ms == 0 {
+                    SystemTime::UNIX_EPOCH
+                } else {
+                    SystemTime::UNIX_EPOCH + Duration::from_millis(token.expiration_ms)
+                };
+                (
+                    name.clone(),
+                    FetchedToken {
+                        token: token.token.clone(),
+                        expiration,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// Whether a token is present and its stored expiration is still in the
+    /// future. This uses the local expiration: the PET header has no duration
+    /// in the format rustpush has observed, so it is stored with a 300 s
+    /// default (see [`Self::parse_pet_header`]).
+    pub fn has_valid_token(&self, name: &str) -> bool {
+        self.tokens
+            .get(name)
+            .is_some_and(|t| t.expiration > SystemTime::now())
     }
 
     pub fn get_name(&self) -> (String, String) {
@@ -1038,8 +1123,35 @@ impl<T: AnisetteProvider> AppleAccount<T> {
     }
 
     fn parse_pet_header(&mut self, data: &str) {
-        let decoded = String::from_utf8(base64::decode(data).unwrap()).unwrap();
-        self.tokens.insert("com.apple.gs.idms.pet".to_string(), FetchedToken { token: decoded.split(":").nth(1).unwrap().to_string(), expiration: SystemTime::now() + Duration::from_secs(decoded.split(":").nth(2).map(|a| a.parse::<u64>().expect("Bad pet format")).unwrap_or(300)) });
+        let decoded = match base64::decode(data)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
+            Some(decoded) => decoded,
+            None => {
+                error!("PET header was not valid base64 UTF-8");
+                return;
+            }
+        };
+        let mut parts = decoded.split(':');
+        let _id = parts.next();
+        let Some(token) = parts.next() else {
+            error!("PET header missing token");
+            return;
+        };
+        let header_duration = parts.next().and_then(|d| d.parse::<u64>().ok());
+        let lifetime_secs = header_duration.unwrap_or(300);
+        info!(
+            "PET token issued (lifetime {lifetime_secs}s, duration_in_header={})",
+            header_duration.is_some()
+        );
+        self.tokens.insert(
+            "com.apple.gs.idms.pet".to_string(),
+            FetchedToken {
+                token: token.to_string(),
+                expiration: SystemTime::now() + Duration::from_secs(lifetime_secs),
+            },
+        );
     }
 
     fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
@@ -1095,5 +1207,130 @@ impl<T: AnisetteProvider> AppleAccount<T> {
 
 
         Ok(headers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnisette::AnisetteClient;
+    use std::collections::HashMap;
+
+    struct DummyProvider;
+
+    impl AnisetteProvider for DummyProvider {
+        fn get_anisette_headers(
+            &mut self,
+        ) -> impl std::future::Future<
+            Output = Result<HashMap<String, String>, omnisette::AnisetteError>,
+        > + Send {
+            async { Ok(HashMap::new()) }
+        }
+    }
+
+    fn test_account() -> AppleAccount<DummyProvider> {
+        let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(
+            DummyProvider,
+        )));
+        AppleAccount::new_with_anisette(LoginClientInfo::default(), anisette)
+            .expect("test account")
+    }
+
+    #[test]
+    fn import_export_session_roundtrips_and_checks_token_expiry() {
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let future_ms = now_ms + 60_000;
+        let past_ms = now_ms.saturating_sub(60_000);
+
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            "com.apple.gs.idms.pet".to_string(),
+            SessionToken {
+                token: "pet-token".into(),
+                expiration_ms: future_ms,
+            },
+        );
+        tokens.insert(
+            "expired.token".to_string(),
+            SessionToken {
+                token: "old-token".into(),
+                expiration_ms: past_ms,
+            },
+        );
+        let mut spd = plist::Dictionary::new();
+        spd.insert(
+            "DsPrsId".into(),
+            plist::Value::String("12345".into()),
+        );
+        let session = AccountSession {
+            username: Some("alice@example.com".into()),
+            spd: Some(spd),
+            hashed_password: Some(vec![1, 2, 3, 4]),
+            tokens,
+        };
+
+        let mut account = test_account();
+        account.import_session(&session);
+        assert!(account.has_valid_token("com.apple.gs.idms.pet"));
+        assert!(!account.has_valid_token("expired.token"));
+        assert!(!account.has_valid_token("missing.token"));
+        assert_eq!(account.get_pet().as_deref(), Some("pet-token"));
+
+        let exported = account.export_session();
+        assert_eq!(exported.username, session.username);
+        assert_eq!(exported.hashed_password, session.hashed_password);
+        assert_eq!(
+            exported.tokens["com.apple.gs.idms.pet"].token,
+            "pet-token"
+        );
+        assert_eq!(
+            exported.tokens["com.apple.gs.idms.pet"].expiration_ms,
+            future_ms
+        );
+
+        // The persisted file stores this struct as an XML plist.
+        let mut buf = Vec::new();
+        plist::to_writer_xml(&mut buf, &exported).unwrap();
+        let decoded: AccountSession = plist::from_bytes(&buf).unwrap();
+        assert_eq!(decoded.tokens.len(), 2);
+
+        let mut restored = test_account();
+        restored.import_session(&decoded);
+        assert!(restored.has_valid_token("com.apple.gs.idms.pet"));
+        assert!(!restored.has_valid_token("expired.token"));
+    }
+
+    #[test]
+    fn parse_pet_header_records_header_duration_or_defaults_to_300s() {
+        let mut account = test_account();
+
+        account.parse_pet_header(&base64::encode("id:pet-no-duration"));
+        let token = account.tokens.get("com.apple.gs.idms.pet").unwrap();
+        assert_eq!(token.token, "pet-no-duration");
+        let remaining = token
+            .expiration
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .as_secs();
+        assert!(
+            (290..=300).contains(&remaining),
+            "PET without duration should default to 300s, got {remaining}s"
+        );
+
+        account.parse_pet_header(&base64::encode("id:pet-with-duration:3600"));
+        let token = account.tokens.get("com.apple.gs.idms.pet").unwrap();
+        assert_eq!(token.token, "pet-with-duration");
+        let remaining = token
+            .expiration
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .as_secs();
+        assert!(
+            (3590..=3600).contains(&remaining),
+            "PET with duration should use the header duration, got {remaining}s"
+        );
     }
 }

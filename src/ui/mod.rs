@@ -332,6 +332,9 @@ button.reply-quote:hover {
 struct Ui {
     store: Store,
     backend: Arc<dyn Backend>,
+    /// Receive-loop event channel; used to refresh after an automatic
+    /// post-re-verification sync.
+    notify: async_channel::Sender<RecvEvent>,
     split: adw::NavigationSplitView,
     content_page: adw::NavigationPage,
     rename_button: gtk::Button,
@@ -465,6 +468,9 @@ struct Ui {
     /// identity registration state (re-registering, transient failure, logged
     /// out by Apple).
     reg_banner: adw::Banner,
+    /// Banner shown when an automatic iCloud sync failed because Apple
+    /// requires the user to re-verify their Apple ID.
+    sync_banner: adw::Banner,
     /// Guards repeated LoggedOut desktop notifications: set to true once a
     /// notification has been sent for the current LoggedOut episode, reset
     /// back to false when Registered arrives.
@@ -569,6 +575,18 @@ impl CatchUp {
             result = self.backend.sync_missed_messages(&self.store, cutoff_ms, false).await;
         }
         log::info!("catch-up sync ({trigger:?}): {result:?}");
+        if let Some(error) = result.error.as_deref() {
+            if error.contains(crate::protocol::APPLE_LOGIN_FAILED_PREFIX) {
+                let _ = self
+                    .notify
+                    .send(RecvEvent::SyncNeedsReverify {
+                        reason: error.to_string(),
+                    })
+                    .await;
+            }
+        } else {
+            let _ = self.notify.send(RecvEvent::SyncClean).await;
+        }
         if result.messages_processed > 0 || result.deleted > 0 {
             let _ = self.notify.send(RecvEvent::Applied).await;
         }
@@ -585,6 +603,9 @@ pub fn enter_messaging(
     monitor: &Arc<crate::power::PowerMonitor>,
 ) {
     install_css();
+
+    // Receive loop -> persist -> pulse -> refresh.
+    let (tx, rx) = async_channel::unbounded::<RecvEvent>();
 
     // --- sidebar (chat list) ---
     // Rows are built by `chat_factory` (wired below, once `ui` exists) only
@@ -880,9 +901,12 @@ pub fn enter_messaging(
     // the stack, so it's visible whether a chat is open or not.
     let reg_banner = adw::Banner::new("");
     reg_banner.set_revealed(false);
+    let sync_banner = adw::Banner::new("");
+    sync_banner.set_revealed(false);
     let content_body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
+    content_body.append(&sync_banner);
     content_body.append(&reg_banner);
     content_body.append(&content_stack);
 
@@ -902,6 +926,7 @@ pub fn enter_messaging(
     let ui = Ui {
         store: store.clone(),
         backend: backend.clone(),
+        notify: tx.clone(),
         split: split.clone(),
         content_page: content_page.clone(),
         rename_button: rename_button.clone(),
@@ -966,6 +991,7 @@ pub fn enter_messaging(
         current_text: Rc::new(RefCell::new(std::collections::HashMap::new())),
         current_attachments: Rc::new(RefCell::new(std::collections::HashMap::new())),
         reg_banner: reg_banner.clone(),
+        sync_banner: sync_banner.clone(),
         reg_notified: Rc::new(Cell::new(false)),
         heal_in_flight: Rc::new(Cell::new(false)),
         heal_blocked: Rc::new(Cell::new(false)),
@@ -1418,7 +1444,6 @@ pub fn enter_messaging(
     );
 
     // Receive loop -> persist -> pulse -> refresh.
-    let (tx, rx) = async_channel::unbounded::<RecvEvent>();
     #[cfg(feature = "rustpush")]
     let catch_up_notify = tx.clone();
     let kick = backend.start_receiving(&connection, &client, handles, store.clone(), tx);
@@ -1521,6 +1546,11 @@ pub fn enter_messaging(
         }
     });
 
+    let ui_for_sync_banner = ui.clone();
+    sync_banner.connect_button_clicked(move |_| {
+        ui_for_sync_banner.prompt_sync_reauth();
+    });
+
     let ui_refresh = ui.clone();
     gtk_bridge::forward(rx, move |ev| match ev {
         RecvEvent::Applied => ui_refresh.schedule_refresh(),
@@ -1533,6 +1563,7 @@ pub fn enter_messaging(
             {
                 let backend = ui_refresh.backend.clone();
                 let store = ui_refresh.store.clone();
+                let notify = ui_refresh.notify.clone();
                 crate::runtime::runtime().spawn(async move {
                     let now_unix_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1542,8 +1573,30 @@ pub fn enter_messaging(
                     // Not forced: respects the cloud-sync toggle and backoff.
                     let result = backend.sync_missed_messages(&store, cutoff_ms, false).await;
                     log::info!("drop-triggered sync: {result:?}");
+                    if let Some(error) = result.error.as_deref() {
+                        if error.contains(crate::protocol::APPLE_LOGIN_FAILED_PREFIX) {
+                            let _ = notify
+                                .send(RecvEvent::SyncNeedsReverify {
+                                    reason: error.to_string(),
+                                })
+                                .await;
+                        }
+                    }
                 });
             }
+        }
+        RecvEvent::SyncNeedsReverify { reason } => {
+            ui_refresh
+                .sync_banner
+                .set_title("Apple ID verification needed for iCloud sync");
+            ui_refresh
+                .sync_banner
+                .set_button_label(Some("Re-verify…"));
+            ui_refresh.sync_banner.set_tooltip_text(Some(&reason));
+            ui_refresh.sync_banner.set_revealed(true);
+        }
+        RecvEvent::SyncClean => {
+            ui_refresh.sync_banner.set_revealed(false);
         }
         RecvEvent::LinkPreviewUpdated { guid, part_idx } => {
             ui_refresh.refresh_link_card(&guid, part_idx)
@@ -1733,6 +1786,43 @@ impl Ui {
             banner_reauth: self.banner_reauth.clone(),
             notified: self.reg_notified.clone(),
         }
+    }
+
+    /// Sync-banner button: run the Apple ID re-verification flow and, on
+    /// success, hide the banner and sync again. Kept separate from the
+    /// registration-heal prompt so this never mints an IDS auth cert.
+    fn prompt_sync_reauth(&self) {
+        let banner_status = self.sync_banner.clone();
+        let banner_success = self.sync_banner.clone();
+        let backend = self.backend.clone();
+        let store = self.store.clone();
+        let notify = self.notify.clone();
+        present_reauth_dialog_with(
+            self.backend.clone(),
+            move |status| banner_status.set_title(status),
+            move || {
+                banner_success.set_revealed(false);
+                let backend = backend.clone();
+                let store = store.clone();
+                let notify = notify.clone();
+                crate::runtime::runtime().spawn(async move {
+                    let cutoff = crate::sync::manual_sync_cutoff_ms(now_ms());
+                    let result = backend.sync_missed_messages(&store, cutoff, false).await;
+                    log::info!("post-reverify sync: {result:?}");
+                    if let Some(error) = result.error.as_deref() {
+                        if error.contains(crate::protocol::APPLE_LOGIN_FAILED_PREFIX) {
+                            let _ = notify
+                                .send(RecvEvent::SyncNeedsReverify {
+                                    reason: error.to_string(),
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+                    let _ = notify.send(RecvEvent::Applied).await;
+                });
+            },
+        );
     }
 }
 

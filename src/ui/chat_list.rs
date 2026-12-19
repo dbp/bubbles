@@ -1035,6 +1035,7 @@ impl super::Ui {
                 let store = self.store.clone();
                 let status_label = sync_now_status.clone();
                 let button = sync_now_button.clone();
+                let sync_banner = self.sync_banner.clone();
                 let _window = self.window.clone();
                 sync_now_button.connect_clicked(move |btn| {
                     btn.set_sensitive(false);
@@ -1043,6 +1044,7 @@ impl super::Ui {
                     let store = store.clone();
                     let status_label = status_label.clone();
                     let button = button.clone();
+                    let sync_banner = sync_banner.clone();
                     // Run the orchestrator on the Tokio runtime (it touches
                     // hyper, which requires a reactor — `glib::spawn_future_local`
                     // doesn't provide one and would panic). Bridge the result
@@ -1093,6 +1095,7 @@ impl super::Ui {
                         };
                         let _ = tx.send(result);
                     });
+                    let sync_banner_ui = sync_banner.clone();
                     glib::spawn_future_local(async move {
                         let result = match rx.await {
                             Ok(r) => r,
@@ -1125,11 +1128,18 @@ impl super::Ui {
                                 // the full sign-out that also drops the
                                 // hardware pairing.
                                 if e.contains(crate::protocol::APPLE_LOGIN_FAILED_PREFIX) {
-                                    present_reauth_dialog(backend_ui.clone(), status_label.clone());
+                                    let status = status_label.clone();
+                                    let banner = sync_banner_ui.clone();
+                                    present_reauth_dialog_with(
+                                        backend_ui.clone(),
+                                        move |text| status.set_text(text),
+                                        move || banner.set_revealed(false),
+                                    );
                                 }
                                 return;
                             }
                         };
+                        sync_banner_ui.set_revealed(false);
                         status_label.set_text(&summary);
                         log::info!("manual sync: {summary}");
                         button.set_sensitive(true);
@@ -1145,11 +1155,11 @@ impl super::Ui {
         #[cfg(feature = "rustpush")]
         {
             let reauth_row = adw::ActionRow::builder()
-                .title("Apple ID password")
-                .subtitle("Re-enter your password if sync reports an Apple ID login failure. Keeps your hardware pairing and iMessage registration.")
+                .title("Apple ID verification")
+                .subtitle("Re-verify your Apple ID (password and code) if sync reports a login failure. Keeps your hardware pairing and iMessage registration.")
                 .build();
             let reauth_button = gtk::Button::builder()
-                .label("Re-enter…")
+                .label("Re-verify…")
                 .halign(gtk::Align::End)
                 .valign(gtk::Align::Center)
                 .build();
@@ -1166,8 +1176,15 @@ impl super::Ui {
             {
                 let backend = self.backend.clone();
                 let status = reauth_status.clone();
+                let sync_banner = self.sync_banner.clone();
                 reauth_button.connect_clicked(move |_| {
-                    present_reauth_dialog(backend.clone(), status.clone());
+                    let status = status.clone();
+                    let banner = sync_banner.clone();
+                    present_reauth_dialog_with(
+                        backend.clone(),
+                        move |text| status.set_text(text),
+                        move || banner.set_revealed(false),
+                    );
                 });
             }
             sync_group.add(&reauth_row);

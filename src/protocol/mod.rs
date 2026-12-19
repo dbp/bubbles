@@ -190,6 +190,19 @@ pub enum RegistrationStatus {
     },
 }
 
+/// A step in the in-app Apple ID re-verification flow (password plus any
+/// interactive 2FA Apple asks for). Unlike onboarding, completing it keeps
+/// the existing hardware pairing and iMessage registration intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReverifyStep {
+    /// Password and verification are complete; credentials and session saved.
+    SignedIn,
+    /// Apple accepted the password and sent a code to trusted devices.
+    NeedsDeviceCode,
+    /// Apple accepted the password and sent an SMS code.
+    NeedsSmsCode,
+}
+
 /// Prefix of every backend error that means the Apple ID password login
 /// itself did not complete (rejected password, missing saved credentials,
 /// interactive verification required). The UI matches on it to offer the
@@ -243,6 +256,12 @@ pub enum RecvEvent {
     /// acknowledged them, so Apple will not resend; the only way to recover
     /// them is a cloud sync.
     Dropped { count: u64 },
+    /// An automatic cloud sync failed because Apple rejected the saved or
+    /// restored session and the user must re-verify their Apple ID.
+    SyncNeedsReverify { reason: String },
+    /// An automatic cloud sync completed without an error; clears a stale
+    /// re-verification banner.
+    SyncClean,
 }
 
 #[async_trait]
@@ -456,18 +475,34 @@ pub trait Backend: Send + Sync {
         None
     }
 
-    /// Re-run the Apple ID password login with a freshly typed password and,
-    /// on success, rewrite the saved credentials so the automatic replay
-    /// (cloud sync, cert self-heal) works again. Leaves the hardware pairing
-    /// and iMessage registration untouched. Returns a short status message
-    /// for the UI on success, and a user-facing reason on failure.
-    async fn reauth_with_password(
+    /// Begin the in-app re-verification flow with a freshly typed password.
+    /// On success the saved credentials and Apple session are rewritten and
+    /// the account is ready for sync; the hardware pairing and iMessage
+    /// registration are left untouched. `NeedsDeviceCode`/`NeedsSmsCode` mean
+    /// Apple accepted the password and requires the code submitted through
+    /// [`Backend::reverify_submit_code`].
+    async fn reverify_with_password(
         &self,
         _username: &str,
         _password: &str,
-    ) -> std::result::Result<String, String> {
-        Err("re-authentication is not supported by this backend".to_string())
+    ) -> std::result::Result<ReverifyStep, String> {
+        Err("re-verification is not supported by this backend".to_string())
     }
+
+    /// Submit the code for the verification step started by
+    /// [`Backend::reverify_with_password`]. On a failed device code the
+    /// backend either restarts the device verification session or clears the
+    /// pending state and says so in the error.
+    async fn reverify_submit_code(
+        &self,
+        _code: String,
+    ) -> std::result::Result<ReverifyStep, String> {
+        Err("re-verification is not supported by this backend".to_string())
+    }
+
+    /// Abandon any pending re-verification started by
+    /// [`Backend::reverify_with_password`].
+    fn reverify_cancel(&self) {}
 
     /// Recover from [`RegistrationStatus::AuthExpired`]: try a plain
     /// re-register, and if Apple still rejects the auth cert, refresh the

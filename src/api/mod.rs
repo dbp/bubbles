@@ -466,6 +466,118 @@ pub fn stored_username(path: &str) -> Option<String> {
         .map(|s| s.username)
 }
 
+const ACCOUNT_SESSION_FILE: &str = "account_session.dat";
+
+fn account_session_key() -> anyhow::Result<AesKeystoreKey> {
+    Ok(AesKeystoreKey::ensure("gsa:session", 256, KeystoreAccessRules {
+        block_modes: vec![EncryptMode::Gcm],
+        can_encrypt: true,
+        can_decrypt: true,
+        ..Default::default()
+    })?)
+}
+
+/// Persist the authenticated account's identifiers and tokens encrypted with
+/// the local keystore so the next launch can resume without replaying the
+/// password login. Best-effort: failure is logged, never fails sign-in.
+fn persist_account_session(conf_dir: &Path, account: &AppleAccount<DefaultAnisetteProvider>) {
+    let result = (|| -> anyhow::Result<()> {
+        let session = account.export_session();
+        let token_count = session.tokens.len();
+        let buf = plist_to_buf(&session)?;
+        let key = account_session_key()?;
+        let encrypted = key.encrypt(&buf, &mut EncryptMode::Gcm)?;
+        crate::persist::write_atomic(&conf_dir.join(ACCOUNT_SESSION_FILE), &encrypted)?;
+        info!("saved Apple ID session ({token_count} tokens)");
+        Ok(())
+    })();
+    if let Err(e) = result {
+        warn!("failed to persist Apple ID session: {e:#}");
+    }
+}
+
+fn read_account_session(conf_dir: &Path) -> anyhow::Result<Option<rustpush::AccountSession>> {
+    let path = conf_dir.join(ACCOUNT_SESSION_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let key = account_session_key()?;
+    let decrypted = key.decrypt(&bytes, &EncryptMode::Gcm)?;
+    let session = plist::from_bytes::<rustpush::AccountSession>(&decrypted)?;
+    Ok(Some(session))
+}
+
+/// Remove the persisted Apple ID session (sign-out, credential reset, or
+/// after Apple rejects a restored session).
+pub fn clear_account_session(path: &str) {
+    let dir = PathBuf::from_str(path).unwrap_or_default();
+    let _ = std::fs::remove_file(dir.join(ACCOUNT_SESSION_FILE));
+}
+
+/// Whether a persisted Apple ID session file exists. It may still be expired
+/// or invalid; use [`restore_account_session`] to check that.
+pub fn has_account_session(path: &str) -> bool {
+    PathBuf::from_str(path)
+        .map(|dir| dir.join(ACCOUNT_SESSION_FILE).exists())
+        .unwrap_or(false)
+}
+
+/// Restore the persisted Apple ID session if its tokens are still valid.
+///
+/// `Ok(None)` means there is no saved session, it is corrupt, or its PET token
+/// expired, so the caller should fall back to the saved-password login. A
+/// session that is restored but later rejected by Apple must be cleared with
+/// [`clear_account_session`] so the next attempt goes through re-verification.
+pub async fn restore_account_session(
+    path: &str,
+    conf: &JoinedOSConfig,
+    conn: &APSConnection,
+    anisette: &ArcAnisetteClient<DefaultAnisetteProvider>,
+) -> anyhow::Result<Option<Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>>> {
+    let conf_dir = PathBuf::from_str(path).unwrap();
+    let session = match read_account_session(&conf_dir) {
+        Ok(Some(session)) => session,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            warn!("cannot read persisted Apple ID session: {e:#}");
+            clear_account_session(path);
+            return Ok(None);
+        }
+    };
+    let mut apple_account =
+        AppleAccount::new_with_anisette(get_login_config(&conf_dir, conf, conn).await, anisette.clone())?;
+    apple_account.import_session(&session);
+    let has_spd_fields = apple_account.spd.as_ref().is_some_and(|spd| {
+        spd.get("adsid").is_some() && spd.get("DsPrsId").is_some()
+    });
+    if !has_spd_fields
+        || apple_account.username.is_none()
+        || apple_account.hashed_password.is_none()
+    {
+        warn!("persisted Apple ID session is incomplete; clearing it");
+        clear_account_session(path);
+        return Ok(None);
+    }
+    if !apple_account.has_valid_token("com.apple.gs.idms.pet") {
+        info!("persisted Apple ID session has no valid PET token; falling back to password login");
+        return Ok(None);
+    }
+    info!("restored persisted Apple ID session (valid PET token); skipping password login");
+    Ok(Some(Arc::new(Mutex::new(apple_account))))
+}
+
+/// Persist the latest account tokens after sync/refresh. Best-effort.
+pub async fn save_account_session(
+    path: &str,
+    account: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>,
+) {
+    let conf_dir = PathBuf::from_str(path).unwrap();
+    let account = account.lock().await;
+    persist_account_session(&conf_dir, &account);
+}
+
 pub async fn try_auth(path: String, conf: &JoinedOSConfig, conn: &APSConnection, anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, creds: Option<(String, String)>) -> anyhow::Result<(Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, LoginState)> {
     let conf_dir = PathBuf::from_str(&path).unwrap();
     info!("Here");
@@ -495,6 +607,9 @@ pub async fn try_auth(path: String, conf: &JoinedOSConfig, conn: &APSConnection,
     };
 
     let login_state = apple_account.login_email_pass(&result.0, &result.1).await?;
+    if matches!(login_state, LoginState::LoggedIn) {
+        persist_account_session(&conf_dir, &apple_account);
+    }
 
     info!("Here3");
 
@@ -556,6 +671,7 @@ fn write_gsa_credentials(conf_dir: &Path, account: &AppleAccount<DefaultAnisette
         saved_hash.len()
     );
     crate::persist::write_atomic(&conf_dir.join("gsa.plist"), &plist_to_buf(&gsa_config)?)?;
+    persist_account_session(conf_dir, account);
     Ok(())
 }
 
@@ -657,21 +773,45 @@ pub async fn send_2fa_to_devices(state: &Arc<Mutex<AppleAccount<DefaultAnisetteP
     Ok((client_session, LoginState::Needs2FAVerification, sid))
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors the upstream rustpush::verify_2fa signature; diverging from upstream would make re-vendoring painful.
-pub async fn verify_2fa(path: String, client: &mut CircleClientSession<DefaultAnisetteProvider>, _anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, os_config: &JoinedOSConfig, account: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, watcher: &mut broadcast::Receiver<APSMessage>, idms: &Arc<IdmsAuthListener>, code: String) -> anyhow::Result<(LoginState, Option<IDSUser>)> {
+/// Submit a trusted-device verification code and wait for Apple's circle
+/// response. Does not mint a new IDS auth cert (`do_login`); callers that need
+/// that (onboarding) wrap this with [`verify_2fa`].
+pub async fn verify_2fa_code(
+    client: &mut CircleClientSession<DefaultAnisetteProvider>,
+    watcher: &mut broadcast::Receiver<APSMessage>,
+    idms: &Arc<IdmsAuthListener>,
+    code: String,
+) -> anyhow::Result<LoginState> {
     client.send_code(&code).await?;
 
-    // todo add timeout
-    let mut login_state = tokio::time::timeout(Duration::from_secs(30), async {
-        Ok::<_, PushError>(loop {
-            let msg = watcher.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let msg = match watcher.recv().await {
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!("2FA watcher lagged; skipped {skipped} push messages");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(anyhow!(
+                        "connection lost while waiting for Apple verification; try again"
+                    ));
+                }
+            };
             if let Some(IdmsMessage::CircleRequest(c, _)) = idms.handle(msg)? {
                 if let Some(state) = client.handle_circle_request(&c).await? {
-                    break state;
+                    break Ok::<_, anyhow::Error>(state);
                 }
             }
-        })
-    }).await.map_err(|_| anyhow!("Timed Out!"))??;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("Timed Out!"))?
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors the upstream rustpush::verify_2fa signature; diverging from upstream would make re-vendoring painful.
+pub async fn verify_2fa(path: String, client: &mut CircleClientSession<DefaultAnisetteProvider>, _anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, os_config: &JoinedOSConfig, account: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, watcher: &mut broadcast::Receiver<APSMessage>, idms: &Arc<IdmsAuthListener>, code: String) -> anyhow::Result<(LoginState, Option<IDSUser>)> {
+    let mut login_state = verify_2fa_code(client, watcher, idms, code).await?;
 
     let mut user = None;
     let pet = account.lock().await.get_pet();
@@ -707,13 +847,23 @@ pub async fn send_2fa_sms(locked: Option<CircleClientSession<DefaultAnisetteProv
     Ok(account.send_sms_2fa_to_devices(phone_id).await?)
 }
 
-pub async fn verify_2fa_sms(path: String, account_mut: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, _anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, config: &JoinedOSConfig, body: &VerifyBody, code: String) -> anyhow::Result<(LoginState, Option<IDSUser>)> {
+/// Submit an SMS verification code. Does not run `do_login` (no new IDS
+/// cert); [`verify_2fa_sms`] adds that for onboarding.
+pub async fn verify_2fa_sms_code(
+    account_mut: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>,
+    body: &VerifyBody,
+    code: String,
+) -> anyhow::Result<LoginState> {
     let mut account = account_mut.lock().await;
-    let mut login_state = account.verify_sms_2fa(code, body.clone()).await?;
+    Ok(account.verify_sms_2fa(code, body.clone()).await?)
+}
+
+pub async fn verify_2fa_sms(path: String, account_mut: &Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, _anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, config: &JoinedOSConfig, body: &VerifyBody, code: String) -> anyhow::Result<(LoginState, Option<IDSUser>)> {
+    let mut login_state = verify_2fa_sms_code(account_mut, body, code).await?;
 
     let mut user = None;
-    if let Some(_pet) = account.get_pet() {
-        drop(account);
+    let pet = account_mut.lock().await.get_pet();
+    if let Some(_pet) = pet {
         let identity = do_login(path, account_mut, None, config).await?;
         user = Some(identity);
 
@@ -762,6 +912,7 @@ fn reset_user(path: &str) {
     let dir = PathBuf::from_str(path).unwrap();
 
     let _ = std::fs::remove_file(dir.join("gsa.plist"));
+    let _ = std::fs::remove_file(dir.join(ACCOUNT_SESSION_FILE));
     let _ = std::fs::remove_file(dir.join("findmy.plist"));
     let _ = std::fs::remove_file(dir.join("facetime.plist"));
     let _ = std::fs::remove_file(dir.join("cloudkit.plist"));
@@ -792,6 +943,7 @@ pub fn clear_session(path: &str) {
         "hw_info.plist",
         "id.plist",
         "gsa.plist",
+        "account_session.dat",
         "keystore.plist",
         "keychain.plist",
         "statuskit.plist",
@@ -850,4 +1002,102 @@ pub async fn make_imclient(path: String, conn: &APSConnection, users: &[IDSUser]
 
 pub async fn get_handles(state: &Arc<IMClient>) -> anyhow::Result<Vec<String>> {
     Ok(state.identity.get_handles().await.to_vec())
+}
+
+#[cfg(test)]
+mod account_session_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn init_test_keystore() {
+        #[cfg(not(target_os = "android"))]
+        init_keystore(SoftwareKeystore {
+            state: Default::default(),
+            update_state: Box::new(|_| {}),
+            encryptor: SoftwareEncryptor(*b"desktopisinsecureyoushouldn'tber"),
+        });
+    }
+
+    fn test_account(dir: &Path) -> AppleAccount<DefaultAnisetteProvider> {
+        let anisette = default_provider(
+            LoginClientInfo::default(),
+            dir.join("anisette_test"),
+        );
+        AppleAccount::new_with_anisette(LoginClientInfo::default(), anisette)
+            .expect("test account")
+    }
+
+    #[test]
+    fn persisted_session_file_encrypts_and_roundtrips_real_account_methods() {
+        init_test_keystore();
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            "com.apple.gs.idms.pet".to_string(),
+            rustpush::SessionToken {
+                token: "pet-secret".into(),
+                expiration_ms: now_ms + 60_000,
+            },
+        );
+        tokens.insert(
+            "expired.token".to_string(),
+            rustpush::SessionToken {
+                token: "old-secret".into(),
+                expiration_ms: now_ms.saturating_sub(60_000),
+            },
+        );
+        let mut spd = plist::Dictionary::new();
+        spd.insert(
+            "DsPrsId".into(),
+            plist::Value::Integer(12345.into()),
+        );
+        spd.insert("adsid".into(), plist::Value::String("AD-123".into()));
+        let session = rustpush::AccountSession {
+            username: Some("alice@example.com".into()),
+            spd: Some(spd),
+            hashed_password: Some(vec![9, 8, 7, 6]),
+            tokens,
+        };
+
+        let mut account = test_account(dir.path());
+        account.import_session(&session);
+        persist_account_session(dir.path(), &account);
+
+        let path = dir.path().to_str().unwrap().to_string();
+        assert!(has_account_session(&path));
+        let raw = std::fs::read(dir.path().join(ACCOUNT_SESSION_FILE)).unwrap();
+        assert!(
+            !raw.windows(10).any(|w| w == b"pet-secret"),
+            "session file must be encrypted"
+        );
+
+        let read = read_account_session(dir.path()).unwrap().unwrap();
+        assert_eq!(read.username.as_deref(), Some("alice@example.com"));
+        assert_eq!(read.tokens["com.apple.gs.idms.pet"].token, "pet-secret");
+
+        let mut restored = test_account(dir.path());
+        restored.import_session(&read);
+        assert!(restored.has_valid_token("com.apple.gs.idms.pet"));
+        assert!(!restored.has_valid_token("expired.token"));
+        assert!(!restored.has_valid_token("missing.token"));
+    }
+
+    #[test]
+    fn clear_session_and_clear_account_session_remove_persisted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let session_file = dir.path().join(ACCOUNT_SESSION_FILE);
+        std::fs::write(&session_file, b"session").unwrap();
+        assert!(has_account_session(&path));
+        clear_account_session(&path);
+        assert!(!has_account_session(&path));
+
+        std::fs::write(&session_file, b"session").unwrap();
+        clear_session(&path);
+        assert!(!session_file.exists());
+    }
 }
