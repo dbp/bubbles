@@ -4,7 +4,7 @@
 //! and the CSS installer.
 
 use super::*;
-use super::media::{image_widget, video_widget, texture_from_bytes};
+use super::media::{image_widget, video_widget};
 use super::link_preview::link_preview_card;
 use crate::store::{group_attachments, AttachmentGroup};
 
@@ -475,12 +475,12 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
 
     // Precedence: custom avatar photo (file on disk) → contact photo (EDS) → initials.
     if let Some(path) = chat_avatar_custom_path(c) {
-        if let Some(texture) = load_texture(path) {
-            avatar.set_custom_image(Some(&texture));
+        if let Some(pixbuf) = avatar_pixbuf_from_path(path, 36) {
+            avatar.set_custom_pixbuf(Some(&pixbuf));
         }
     } else if let Some(bytes) = crate::contacts::chat_avatar_bytes(c, &ui.handles, &ui.contacts.borrow()) {
-        if let Some(texture) = texture_from_bytes(bytes) {
-            avatar.set_custom_image(Some(&texture));
+        if let Some(pixbuf) = avatar_pixbuf_from_bytes(bytes, 36) {
+            avatar.set_custom_pixbuf(Some(&pixbuf));
         }
     }
 
@@ -744,8 +744,8 @@ fn incoming_message(
                 if let Some(contact) = crate::contacts::find_contact(contacts, sender) {
                     if let Some(bytes) = &contact.avatar {
                         if !bytes.is_empty() {
-                            if let Some(texture) = texture_from_bytes(bytes) {
-                                avatar.set_custom_image(Some(&texture));
+                            if let Some(pixbuf) = avatar_pixbuf_from_bytes(bytes, 28) {
+                                avatar.set_custom_pixbuf(Some(&pixbuf));
                             }
                         }
                     }

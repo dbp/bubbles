@@ -3,7 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use gtk::{cairo, gdk, gdk_pixbuf};
+use gtk::{cairo, gdk_pixbuf};
 use gtk::gdk::prelude::GdkCairoContextExt;
 use gtk::prelude::*;
 
@@ -70,16 +70,17 @@ const AVATAR_PALETTE: [(u8, u8, u8); 14] = [
 struct AvatarState {
     initials: String,
     color_index: usize,
-    custom_image: Option<gdk::Texture>,
+    custom_pixbuf: Option<gdk_pixbuf::Pixbuf>,
 }
 
 /// A custom avatar widget that renders initials truly centered using Cairo text extents
 /// (visual glyph bounds) instead of Pango's logical ascent+descent.
 ///
-/// Wraps a [`gtk::DrawingArea`] and supports a custom image via [`set_custom_image`](Self::set_custom_image).
+/// Wraps a [`gtk::DrawingArea`] and supports a custom image via [`set_custom_pixbuf`](Self::set_custom_pixbuf).
 pub struct AvatarWidget {
     drawing_area: gtk::DrawingArea,
     state: Rc<RefCell<AvatarState>>,
+    size: i32,
 }
 
 impl AvatarWidget {
@@ -91,7 +92,7 @@ impl AvatarWidget {
         let state = Rc::new(RefCell::new(AvatarState {
             initials,
             color_index,
-            custom_image: None,
+            custom_pixbuf: None,
         }));
 
         let drawing_area = gtk::DrawingArea::new();
@@ -102,12 +103,14 @@ impl AvatarWidget {
             Self::draw_avatar(cr, &state_clone.borrow(), size);
         });
 
-        AvatarWidget { drawing_area, state }
+        AvatarWidget { drawing_area, state, size }
     }
 
-    /// Set or clear the custom image texture.
-    pub fn set_custom_image(&self, texture: Option<&gdk::Texture>) {
-        self.state.borrow_mut().custom_image = texture.cloned();
+    /// Set or clear the custom avatar image. The pixbuf is fitted to the widget
+    /// once here so painting it is a plain blit.
+    pub fn set_custom_pixbuf(&self, pixbuf: Option<&gdk_pixbuf::Pixbuf>) {
+        let fitted = pixbuf.and_then(|pb| fit_pixbuf(pb, self.size));
+        self.state.borrow_mut().custom_pixbuf = fitted;
         self.drawing_area.queue_draw();
     }
 
@@ -124,8 +127,8 @@ impl AvatarWidget {
         cr.arc(s / 2.0, s / 2.0, s / 2.0, 0.0, 2.0 * std::f64::consts::PI);
         cr.clip();
 
-        if let Some(texture) = &state.custom_image {
-            Self::draw_custom_image(cr, texture, size);
+        if let Some(pixbuf) = &state.custom_pixbuf {
+            Self::draw_custom_image(cr, pixbuf, size);
         } else {
             // Fill the circle with the avatar color
             let (r, g, b) = AVATAR_PALETTE[state.color_index];
@@ -165,36 +168,33 @@ impl AvatarWidget {
         let _ = cr.show_text(initials);
     }
 
-    fn draw_custom_image(cr: &cairo::Context, texture: &gdk::Texture, size: i32) {
+    fn draw_custom_image(cr: &cairo::Context, pixbuf: &gdk_pixbuf::Pixbuf, size: i32) {
         let s = size as f64;
-        let (tw, th) = (texture.width() as f64, texture.height() as f64);
-        if tw <= 0.0 || th <= 0.0 {
+        let (pw, ph) = (pixbuf.width() as f64, pixbuf.height() as f64);
+        if pw <= 0.0 || ph <= 0.0 {
             return;
         }
-
-        // Scale to fit within the circle (longer dimension = size)
-        let scale = s / tw.max(th);
-        let (sw, sh) = ((tw * scale) as i32, (th * scale) as i32);
-        let ox = (s - sw as f64) / 2.0;
-        let oy = (s - sh as f64) / 2.0;
-
-        // Get a pixbuf from the texture and draw it centered
-        if let Some(pixbuf) = texture_to_pixbuf(texture) {
-            if let Some(scaled) = pixbuf.scale_simple(sw, sh, gdk_pixbuf::InterpType::Bilinear) {
-                cr.set_source_pixbuf(&scaled, ox, oy);
-                let _ = cr.paint();
-            }
-        }
+        let ox = (s - pw) / 2.0;
+        let oy = (s - ph) / 2.0;
+        cr.set_source_pixbuf(pixbuf, ox, oy);
+        let _ = cr.paint();
     }
 }
 
-/// Convert a `gdk::Texture` to a `gdk_pixbuf::Pixbuf` via a PNG round-trip.
-fn texture_to_pixbuf(texture: &gdk::Texture) -> Option<gdk_pixbuf::Pixbuf> {
-    let png_bytes = texture.save_to_png_bytes();
-    let loader = gdk_pixbuf::PixbufLoader::new();
-    loader.write(&png_bytes).ok()?;
-    loader.close().ok()?;
-    loader.pixbuf()
+/// Scale `pixbuf` once to fit inside a `size`×`size` box, preserving aspect ratio.
+fn fit_pixbuf(pixbuf: &gdk_pixbuf::Pixbuf, size: i32) -> Option<gdk_pixbuf::Pixbuf> {
+    let (w, h) = (pixbuf.width(), pixbuf.height());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let longest = w.max(h);
+    if longest <= size {
+        return Some(pixbuf.clone());
+    }
+    let scale = size as f64 / longest as f64;
+    let sw = ((w as f64 * scale).round() as i32).max(1);
+    let sh = ((h as f64 * scale).round() as i32).max(1);
+    pixbuf.scale_simple(sw, sh, gdk_pixbuf::InterpType::Bilinear)
 }
 
 #[cfg(test)]

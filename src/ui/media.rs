@@ -4,11 +4,6 @@
 
 use super::*;
 
-/// Decode raw image bytes (PNG/JPEG/etc.) into a `gdk::Texture` for avatar display.
-pub(super) fn texture_from_bytes(bytes: &[u8]) -> Option<gtk::gdk::Texture> {
-    gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(bytes)).ok()
-}
-
 /// Load a texture from `path`. HEIC/HEIF files are decoded via libheif-rs;
 /// all other formats are decoded via gdk-pixbuf, with EXIF orientation applied
 /// to the decoded RGBA pixels before wrapping in a `MemoryTexture`.
@@ -99,6 +94,154 @@ pub(super) fn load_texture(path: &str) -> Option<gtk::gdk::Texture> {
 fn is_heic_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".heic") || lower.ends_with(".heif")
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AvatarCacheKey {
+    Bytes(u64, usize, i32),
+    Path(String, u64, u32, u64, i32),
+}
+
+thread_local! {
+    static AVATAR_CACHE: RefCell<HashMap<AvatarCacheKey, Option<gtk::gdk_pixbuf::Pixbuf>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn avatar_cache_get(key: &AvatarCacheKey) -> Option<Option<gtk::gdk_pixbuf::Pixbuf>> {
+    AVATAR_CACHE.with(|cache| cache.borrow().get(key).cloned())
+}
+
+fn avatar_cache_put(
+    key: AvatarCacheKey,
+    value: Option<gtk::gdk_pixbuf::Pixbuf>,
+) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    const MAX_CACHED_AVATARS: usize = 96;
+    AVATAR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_AVATARS && !cache.contains_key(&key) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, value.clone());
+        value
+    })
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(bytes, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+fn pixbuf_from_rgba(rgba: crate::image::DecodedRgba) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let bytes = gtk::glib::Bytes::from_owned(rgba.pixels);
+    Some(gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &bytes,
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        rgba.width as i32,
+        rgba.height as i32,
+        rgba.width as i32 * 4,
+    ))
+}
+
+fn decode_avatar_pixbuf(bytes: &[u8], max_edge: u32) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    if let Some((w, h)) = crate::image::image_dimensions_from_bytes(bytes) {
+        let long_edge = w.max(h);
+        if long_edge > max_edge && long_edge > 0 {
+            let scale = max_edge as f64 / long_edge as f64;
+            let tw = ((w as f64 * scale).round() as i32).max(1);
+            let th = ((h as f64 * scale).round() as i32).max(1);
+            loader.set_size(tw, th);
+        }
+    }
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    Some(match pixbuf.apply_embedded_orientation() {
+        Some(oriented) => oriented,
+        None => pixbuf,
+    })
+}
+
+/// Cached, downscaled pixbuf for a contact avatar's image bytes.
+pub(super) fn avatar_pixbuf_from_bytes(
+    bytes: &[u8],
+    size: i32,
+) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let key = AvatarCacheKey::Bytes(hash_bytes(bytes), bytes.len(), size);
+    if let Some(cached) = avatar_cache_get(&key) {
+        return cached;
+    }
+    let decoded = decode_avatar_pixbuf(bytes, size.max(1) as u32);
+    avatar_cache_put(key, decoded)
+}
+
+/// Cached, downscaled pixbuf for a custom avatar image file.
+pub(super) fn avatar_pixbuf_from_path(
+    path: &str,
+    size: i32,
+) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let key = AvatarCacheKey::Path(
+        path.to_string(),
+        mtime_secs,
+        mtime_nanos,
+        len,
+        size,
+    );
+    if let Some(cached) = avatar_cache_get(&key) {
+        return cached;
+    }
+    let decoded = if is_heic_path(path) {
+        crate::image::decode_image_rgba(
+            std::path::Path::new(path),
+            Some(size.max(1) as u32),
+        )
+        .ok()
+        .and_then(pixbuf_from_rgba)
+    } else {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| decode_avatar_pixbuf(&bytes, size.max(1) as u32))
+    };
+    avatar_cache_put(key, decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_pixbuf_downscales_from_bytes_and_path() {
+        let rgba = crate::image::DecodedRgba {
+            width: 100,
+            height: 50,
+            pixels: vec![255u8; 100 * 50 * 4],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("avatar.png");
+        crate::image::save_png(&rgba, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let from_bytes = avatar_pixbuf_from_bytes(&bytes, 36).unwrap();
+        assert_eq!((from_bytes.width(), from_bytes.height()), (36, 18));
+        let again = avatar_pixbuf_from_bytes(&bytes, 36).unwrap();
+        assert_eq!((again.width(), again.height()), (36, 18));
+
+        let from_path = avatar_pixbuf_from_path(path.to_str().unwrap(), 36).unwrap();
+        assert_eq!((from_path.width(), from_path.height()), (36, 18));
+    }
 }
 
 #[derive(Clone)]
