@@ -204,6 +204,23 @@ pub fn migrate(c: &Connection) -> rusqlite::Result<()> {
         )?;
         v = 10;
     }
+    if v < 11 {
+        // Indexes for the queries the UI re-runs on every incoming message:
+        // unread counts per chat, the notification watermark scan, and
+        // tapbacks per chat. Without these each refresh scans the whole
+        // message table (163k rows).
+        c.execute_batch(
+            "CREATE INDEX idx_message_unread
+                ON message(chat_id, is_from_me, read_sent, date);
+             CREATE INDEX idx_message_inbound_date
+                ON message(date) WHERE is_from_me = 0 AND associated_guid IS NULL;
+             CREATE INDEX idx_message_tapbacks
+                ON message(chat_id, date) WHERE associated_guid IS NOT NULL;
+             CREATE INDEX idx_attachment_message
+                ON attachment(message_id);",
+        )?;
+        v = 11;
+    }
     c.pragma_update(None, "user_version", v)?;
     Ok(())
 }
@@ -215,16 +232,11 @@ fn attachment_dimensions_for(
     let Some(path) = local_path else {
         return (None, None);
     };
-    let path = Path::new(path);
-    let decoded = if mime.is_some_and(|m| m.starts_with("image/")) {
-        crate::image::decode_image_rgba(path, Some(1024)).ok()
-    } else if mime.is_some_and(|m| m.starts_with("video/")) {
-        crate::video::decode_video_thumbnail_rgba(path, 1024).ok()
-    } else {
-        None
-    };
-    decoded
-        .map(|d| (Some(d.width as i32), Some(d.height as i32)))
+    if !mime.is_some_and(|m| m.starts_with("image/")) {
+        return (None, None);
+    }
+    crate::image::image_dimensions_from_path(Path::new(path))
+        .map(|(w, h)| (Some(w as i32), Some(h as i32)))
         .unwrap_or((None, None))
 }
 
@@ -810,7 +822,7 @@ pub fn incoming_since(c: &Connection, date: i64) -> rusqlite::Result<Vec<NewMess
     let mut stmt = c.prepare(
         "SELECT m.chat_id, h.address, m.text, m.date,
                 EXISTS(SELECT 1 FROM attachment a WHERE a.message_id = m.id)
-         FROM message m
+         FROM message m INDEXED BY idx_message_inbound_date
          LEFT JOIN handle h ON h.id = m.sender_handle_id
          WHERE m.is_from_me = 0 AND m.date > ?1 AND m.associated_guid IS NULL
          ORDER BY m.date ASC, m.id ASC",
@@ -1464,6 +1476,22 @@ impl Store {
         self.conn
             .call(move |c| {
                 upsert_contact(c, &contact)?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Replace the entire contact cache in one transaction.
+    pub async fn replace_contacts(&self, contacts: Vec<Contact>) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                let tx = c.transaction()?;
+                clear_contacts(&tx)?;
+                for contact in &contacts {
+                    upsert_contact(&tx, contact)?;
+                }
+                tx.commit()?;
                 Ok(())
             })
             .await?;
@@ -3023,7 +3051,7 @@ mod tests {
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 10, "user_version must be 10 after migration from a v4 base");
+        assert_eq!(v, 11, "user_version must be 11 after migration from a v4 base");
     }
 
     #[test]
@@ -3636,12 +3664,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_bumps_user_version_to_10() {
+    fn migration_bumps_user_version_to_11() {
         let c = db();
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 10, "migration must bump user_version to 10");
+        assert_eq!(v, 11, "migration must bump user_version to 11");
         let cloud_record_table: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cloud_record'",

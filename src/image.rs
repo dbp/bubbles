@@ -320,6 +320,29 @@ fn read_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Read pixel dimensions from image bytes without decoding pixels.
+///
+/// Understands PNG/JPEG headers directly and asks libheif for HEIC/HEIF
+/// container dimensions. Returns `None` for unrecognised or malformed input.
+pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = read_image_dimensions(bytes) {
+        return Some(dims);
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        use libheif_rs::HeifContext;
+        let ctx = HeifContext::read_from_bytes(bytes).ok()?;
+        let handle = ctx.primary_image_handle().ok()?;
+        return Some((handle.width(), handle.height()));
+    }
+    None
+}
+
+/// Read pixel dimensions from an image file without decoding its pixels.
+pub fn image_dimensions_from_path(path: &Path) -> Option<(u32, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    image_dimensions_from_bytes(&bytes)
+}
+
 /// Apply an EXIF orientation transform (1–8) to decoded RGBA pixel data.
 ///
 /// Orientation 1 returns the input unchanged. Orientations 2–8 produce a
