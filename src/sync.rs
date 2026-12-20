@@ -740,14 +740,21 @@ pub fn read_last_alive(state_dir: &Path) -> Option<i64> {
 /// token refresh degrades to when the refresh could not reach the anisette
 /// server, and one extra attempt costs nothing if it turns out to be real.
 pub fn is_connectivity_error(error: &str) -> bool {
-    const MARKERS: [&str; 8] = [
+    const MARKERS: [&str; 15] = [
         "dns error",
         "Name or service not known",
+        "Temporary failure in name resolution",
         "ConnectError",
         "Connection refused",
+        "Connection reset",
+        "ConnectionReset",
         "Network is unreachable",
         "timed out",
+        "error sending request",
+        "error trying to connect",
         "ErrorGettingAnisette",
+        "AnisetteError",
+        "Anisette Error",
         "Token missing",
     ];
     MARKERS.iter().any(|m| error.contains(m))
@@ -2257,6 +2264,9 @@ mod tests {
         assert!(is_connectivity_error(dns));
         assert!(is_connectivity_error("Token missing"));
         assert!(is_connectivity_error("request timed out after 30s"));
+        assert!(is_connectivity_error(
+            "Anisette Error Request Error error sending request for url (https://ani.sidestore.io/v3/get_headers): error trying to connect: Connection reset by peer (os error 104)!"
+        ));
         assert!(!is_connectivity_error("Apple ID login failed: Enter the correct password for this Apple Account. (-22406)"));
         assert!(!is_connectivity_error("Not in clique!"));
         assert!(!is_connectivity_error(""));

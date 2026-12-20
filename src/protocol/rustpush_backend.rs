@@ -309,11 +309,14 @@ impl RustpushBackend {
                     // The backoff is there so a password Apple rejects is not
                     // retried for a day. A login that never reached Apple (no
                     // network yet after resume, a DNS blip) is no reason to stop
-                    // automatic syncs; the next one simply tries again.
+                    // automatic syncs, and should not be reported as an Apple ID
+                    // login failure that offers re-verification.
+                    let detail = format!("{e:#}");
                     if login_failure_needs_backoff(&format!("{e:?}")) {
                         record_sync_error(&state_dir);
+                        return Err(format!("{APPLE_LOGIN_FAILED_PREFIX}: {detail}"));
                     }
-                    return Err(format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"));
+                    return Err(detail);
                 }
             }
         };
@@ -841,14 +844,27 @@ fn login_failure_needs_backoff(error: &str) -> bool {
 }
 
 /// Whether a sync error string means Apple rejected the account tokens of a
-/// restored session (as opposed to a transient network or CloudKit problem).
+/// restored session (or the saved login now needs interactive verification),
+/// as opposed to a transient network, anisette or CloudKit problem.
+///
+/// `Token missing` must not be treated as a rejection: `get_token` returns
+/// `None` for any refresh failure, including a DNS lookup or anisette-server
+/// connection error. [`crate::sync::is_connectivity_error`] filters those out
+/// before the explicit Apple auth responses are matched.
 fn sync_error_means_session_rejected(error: &str) -> bool {
+    if crate::sync::is_connectivity_error(error) {
+        return false;
+    }
     let lower = error.to_ascii_lowercase();
-    lower.contains("token missing")
-        || lower.contains("failed to authenticate")
+    lower.contains("failed to authenticate")
         || lower.contains("authentication error")
         || (lower.contains("delegate") && lower.contains("login failed"))
         || lower.contains("trusted phone number")
+        || lower.contains("needsdevice2fa")
+        || lower.contains("needssms2fa")
+        || lower.contains("needslogin")
+        || lower.contains("needsextrastep")
+        || lower.contains("authsrp")
 }
 
 /// Stamp `last_sync_error` with "now" so the automatic launch/wake sync backs
@@ -2349,13 +2365,13 @@ impl Backend for RustpushBackend {
             let reason = result.error.clone().unwrap_or_default();
             let was_restored = *self.session_restored.lock().unwrap();
             log::warn!(
-                "sync: Apple rejected account tokens (restored_session={was_restored}: {reason}); clearing session and requiring re-verification"
+                "sync: Apple rejected the saved session or requires verification (restored_session={was_restored}: {reason}); clearing session and requiring re-verification"
             );
             api::clear_account_session(&self.state_path);
             *self.account.lock().unwrap() = None;
             *self.session_restored.lock().unwrap() = false;
             result.error = Some(format!(
-                "{APPLE_LOGIN_FAILED_PREFIX}: Apple rejected the saved Apple session; re-enter your Apple ID password to verify again ({reason})"
+                "{APPLE_LOGIN_FAILED_PREFIX}: Apple requires Apple ID verification again; re-enter your Apple ID password to verify again ({reason})"
             ));
         } else {
             api::save_account_session(&self.state_path, &account).await;
@@ -6943,7 +6959,6 @@ mod session_rejection_tests {
 
     #[test]
     fn auth_errors_are_classified_as_rejected_session() {
-        assert!(sync_error_means_session_rejected("Token missing"));
         assert!(sync_error_means_session_rejected(
             "Failed to authenticate. Try logging in to account.apple.com"
         ));
@@ -6956,15 +6971,28 @@ mod session_rejection_tests {
         assert!(sync_error_means_session_rejected(
             "You need to add a trusted phone number to your Apple Account"
         ));
+        assert!(sync_error_means_session_rejected(
+            "Token refresh failed: Ok(NeedsDevice2FA)"
+        ));
+        assert!(sync_error_means_session_rejected(
+            "Token refresh failed: Err(AuthSrpWithMessage(-22406, \"Enter the correct password\"))"
+        ));
     }
 
     #[test]
     fn transient_errors_are_not_classified_as_rejected_session() {
+        assert!(!sync_error_means_session_rejected("Token missing"));
         assert!(!sync_error_means_session_rejected(
             "HTTP error: error sending request for url"
         ));
         assert!(!sync_error_means_session_rejected(
             "Connection reset by peer"
+        ));
+        assert!(!sync_error_means_session_rejected(
+            "Anisette Error Request Error error sending request for url (https://ani.sidestore.io/v3/get_headers): error trying to connect: Connection reset by peer (os error 104)!"
+        ));
+        assert!(!sync_error_means_session_rejected(
+            r#"Token refresh failed: ErrorGettingAnisette(ReqwestError(reqwest::Error { kind: Request, url: "https://ani.sidestore.io/v3/get_headers", source: hyper::Error(Connect, ConnectError("dns error", Custom { error: "failed to lookup address information: Name or service not known" })) }))"#
         ));
         assert!(!sync_error_means_session_rejected("Timed Out!"));
     }

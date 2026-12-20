@@ -169,6 +169,20 @@ impl<T: AnisetteProvider> TokenProvider<T> {
         self.account.lock().await.get_token(token).await
     }
 
+    /// Like [`Self::get_gsa_token`], but reports why the refresh failed
+    /// instead of collapsing every failure to `TokenMissing`.
+    pub async fn require_gsa_token(&self, token: &str) -> Result<String, PushError> {
+        match self.get_gsa_token(token).await {
+            Some(value) => Ok(value),
+            None => {
+                let reason = self.account.lock().await.last_token_refresh_error();
+                Err(PushError::TokenRefreshFailed(
+                    reason.unwrap_or_else(|| format!("{token} missing")),
+                ))
+            }
+        }
+    }
+
     pub async fn get_gsa_email(&self) -> Option<String> {
         self.account.lock().await.username.clone()
     }
@@ -176,7 +190,7 @@ impl<T: AnisetteProvider> TokenProvider<T> {
     pub async fn refresh_mme(&self) -> Result<(), PushError> {
         let mut mme = self.mme_delegate.lock().await;
 
-        self.get_gsa_token("com.apple.gs.idms.pet").await.ok_or(PushError::TokenMissing)?;
+        self.require_gsa_token("com.apple.gs.idms.pet").await?;
         let delegates = login_apple_delegates(&mut *self.account.lock().await, None, &*self.os_config, &[LoginDelegate::MobileMe]).await?;
 
         *mme = delegates.mobileme;

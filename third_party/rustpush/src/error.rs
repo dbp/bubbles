@@ -152,6 +152,8 @@ pub enum PushError {
     ReportSpamError(u32),
     #[error("Token missing")]
     TokenMissing,
+    #[error("Token refresh failed: {0}")]
+    TokenRefreshFailed(String),
     #[error("APS not ready! {0}")]
     APSNotReady(&'static str),
     #[error("Circle http error {0}")]

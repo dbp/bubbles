@@ -2130,7 +2130,7 @@ impl<P: AnisetteProvider> KeychainClient<P> {
     }
 
     async fn invoke_escrow<T: DeserializeOwned>(&self, request: EscrowRequest) -> Result<T, PushError> {
-        let auth = self.token_provider.get_gsa_token("com.apple.gs.idms.pet").await.ok_or(PushError::TokenMissing)?;
+        let auth = self.token_provider.require_gsa_token("com.apple.gs.idms.pet").await?;
         let email = self.token_provider.get_gsa_email().await.expect("no email!");
 
         let state = self.state.read().await;

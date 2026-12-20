@@ -123,6 +123,7 @@ pub struct AppleAccount<T: AnisetteProvider> {
     client: Client,
     pub tokens: HashMap<String, FetchedToken>,
     pub hashed_password: Option<Vec<u8>>,
+    last_token_refresh_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -314,6 +315,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             username: None,
             tokens: HashMap::new(),
             hashed_password: None,
+            last_token_refresh_error: None,
         })
     }
 
@@ -404,6 +406,14 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         self.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
     }
 
+    /// Why the last token refresh failed, if it did. [`Self::get_token`]
+    /// returns `None` for any refresh failure, so callers that want to
+    /// distinguish a network error from Apple requiring verification can
+    /// inspect this instead of only seeing a missing token.
+    pub fn last_token_refresh_error(&self) -> Option<String> {
+        self.last_token_refresh_error.clone()
+    }
+
     /// Snapshot everything needed to restore this account later. Tokens keep
     /// their absolute expirations so a restored account does not treat stale
     /// tokens as fresh.
@@ -441,6 +451,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         self.username = session.username.clone();
         self.spd = session.spd.clone();
         self.hashed_password = session.hashed_password.clone();
+        self.last_token_refresh_error = None;
         self.tokens = session
             .tokens
             .iter()
@@ -491,9 +502,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             let username = self.username.clone()?;
             let hashed_password = self.hashed_password.clone()?;
             match self.login_email_pass(&username, &hashed_password).await {
-                Ok(LoginState::LoggedIn) => {},
-                _err => {
-                    error!("Failed to refresh tokens, state {_err:?}");
+                Ok(LoginState::LoggedIn) => {
+                    self.last_token_refresh_error = None;
+                }
+                err => {
+                    let reason = format!("{err:?}");
+                    error!("Failed to refresh tokens for {token}, state {reason}");
+                    self.last_token_refresh_error = Some(reason);
                     return None
                 }
             }
