@@ -36,4 +36,6 @@ pub enum Error {
     SerdeError(#[from] serde_json::Error),
     #[error("Disable hardware authentication keys and try again!")]
     HardwareKeyError,
+    #[error("Apple sign-in returned an unexpected web page (HTTP {status}): {detail}")]
+    UnexpectedResponse { status: u16, detail: String },
 }

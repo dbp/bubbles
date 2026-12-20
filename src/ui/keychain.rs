@@ -343,6 +343,10 @@ fn build_reauth_code_dialog(
             "Verify Apple ID",
             "Enter the verification code Apple sent.",
         ),
+        crate::protocol::ReverifyStep::NeedsPassword => (
+            "Verify Apple ID",
+            "Enter your Apple ID password to continue.",
+        ),
     };
     let dialog = adw::AlertDialog::new(Some(title), Some(body));
 
@@ -446,6 +450,15 @@ fn present_reauth_password_step(
                         None,
                     );
                 }
+                Ok(Ok(crate::protocol::ReverifyStep::NeedsPassword)) => {
+                    present_reauth_password_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        Some(username_fallback),
+                        None,
+                    );
+                }
                 Ok(Err(e)) => {
                     log::error!("reauth: {e}");
                     let message = format!("Sign-in failed: {e}");
@@ -543,6 +556,16 @@ fn present_reauth_code_step(
                         None,
                     );
                 }
+                Ok(Ok(crate::protocol::ReverifyStep::NeedsPassword)) => {
+                    set_status_next("Enter your Apple ID password to continue");
+                    present_reauth_password_step(
+                        backend_next,
+                        set_status_next,
+                        on_success_next,
+                        username_next,
+                        None,
+                    );
+                }
                 Ok(Err(e)) => {
                     log::error!("reauth: verification failed: {e}");
                     let message = format!("Verification failed: {e}");
@@ -607,18 +630,70 @@ pub fn present_reauth_dialog_with(
     let set_status: std::rc::Rc<dyn Fn(&str)> = std::rc::Rc::new(set_status);
     let on_success: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_success);
 
-    // The saved username comes from a file, so read it on the tokio side and
-    // only build the dialog once it is known.
-    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    // First try to continue a saved-password login Apple already accepted and
+    // left waiting on 2FA (avoids replaying the password again). Also read the
+    // saved username for the password fallback on the tokio side.
+    let (tx, rx) = tokio::sync::oneshot::channel::<(
+        Option<String>,
+        std::result::Result<crate::protocol::ReverifyStep, String>,
+    )>();
     {
         let backend = backend.clone();
         crate::runtime::runtime().spawn(async move {
-            let _ = tx.send(backend.stored_apple_id().await);
+            let resume = backend.reverify_resume().await;
+            let username = backend.stored_apple_id().await;
+            let _ = tx.send((username, resume));
         });
     }
     glib::spawn_future_local(async move {
-        let username = rx.await.ok().flatten();
-        present_reauth_password_step(backend, set_status, on_success, username, None);
+        let (username, resume) = match rx.await {
+            Ok(value) => value,
+            Err(_) => (None, Err("verification was interrupted".to_string())),
+        };
+        match resume {
+            Ok(crate::protocol::ReverifyStep::SignedIn) => {
+                log::info!("reauth: resumed verification already signed in");
+                set_status("Signed in. Saved credentials updated; try Sync Now again.");
+                on_success();
+            }
+            Ok(crate::protocol::ReverifyStep::NeedsDeviceCode) => {
+                set_status("Enter the verification code sent to your trusted devices");
+                present_reauth_code_step(
+                    backend,
+                    set_status,
+                    on_success,
+                    crate::protocol::ReverifyStep::NeedsDeviceCode,
+                    username,
+                    None,
+                );
+            }
+            Ok(crate::protocol::ReverifyStep::NeedsSmsCode) => {
+                set_status("Enter the verification code sent by SMS");
+                present_reauth_code_step(
+                    backend,
+                    set_status,
+                    on_success,
+                    crate::protocol::ReverifyStep::NeedsSmsCode,
+                    username,
+                    None,
+                );
+            }
+            Ok(crate::protocol::ReverifyStep::NeedsPassword) => {
+                present_reauth_password_step(backend, set_status, on_success, username, None);
+            }
+            Err(e) => {
+                log::error!("reauth: could not resume verification: {e}");
+                let message = format!("Could not send verification code: {e}");
+                set_status(&message);
+                present_reauth_password_step(
+                    backend,
+                    set_status,
+                    on_success,
+                    username,
+                    Some(message),
+                );
+            }
+        }
     });
 }
 

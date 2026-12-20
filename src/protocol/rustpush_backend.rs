@@ -94,6 +94,10 @@ pub struct RustpushBackend {
     session_restored: StdMutex<bool>,
     /// Pending in-app re-verification, if any.
     pending_reverify: Mutex<Option<PendingReverify>>,
+    /// Apple account from a saved-password login that returned NeedsDevice2Fa /
+    /// NeedsSms2Fa. Kept so the re-verify dialog can send the code without
+    /// replaying the password login again.
+    saved_reverify: StdMutex<Option<(AppleAcct, LoginState)>>,
     /// In-memory anisette client handle; used by `sync_missed_messages`.
     /// Populated after `make_anisette` is called.
     anisette: StdMutex<Option<Anis>>,
@@ -148,6 +152,7 @@ impl RustpushBackend {
             account: StdMutex::new(None),
             session_restored: StdMutex::new(false),
             pending_reverify: Mutex::new(None),
+            saved_reverify: StdMutex::new(None),
             anisette: StdMutex::new(None),
             config: StdMutex::new(None),
             conn: StdMutex::new(None),
@@ -317,8 +322,17 @@ impl RustpushBackend {
             // Apple accepted the password but wants an interactive step
             // (2FA, extra verification). Nothing below works without a PET,
             // so report it instead of letting do_login fail with an opaque
-            // "No pet!".
+            // "No pet!". Keep the account for the re-verify dialog so it can
+            // send the verification code without another password login.
             let state = map_state(login_state);
+            if matches!(
+                state,
+                LoginState::NeedsDevice2Fa
+                    | LoginState::NeedsSms2Fa
+                    | LoginState::NeedsSms2FaVerification(_)
+            ) {
+                *self.saved_reverify.lock().unwrap() = Some((account, state.clone()));
+            }
             log::warn!(
                 "reconstruct_account: Apple ID login needs interactive verification: {state:?}"
             );
@@ -337,6 +351,7 @@ impl RustpushBackend {
         ) {
             log::warn!("clear_last_sync_error failed: {e}");
         }
+        *self.saved_reverify.lock().unwrap() = None;
         *self.account.lock().unwrap() = Some(account);
         *self.session_restored.lock().unwrap() = from_session;
         Ok(())
@@ -370,6 +385,7 @@ impl RustpushBackend {
             })?;
         *self.account.lock().unwrap() = Some(account.clone());
         *self.session_restored.lock().unwrap() = false;
+        *self.saved_reverify.lock().unwrap() = None;
         let state_dir = std::path::PathBuf::from(&self.state_path);
         if let Err(e) = crate::sync::clear_last_sync_error(
             &state_dir.join(crate::sync::LAST_SYNC_ERROR_FILENAME),
@@ -379,6 +395,90 @@ impl RustpushBackend {
         let username = account.lock().await.username.clone().unwrap_or_default();
         log::info!("reverify: signed in as {username}; saved credentials and session");
         Ok(ReverifyStep::SignedIn)
+    }
+
+    /// Move an account whose password Apple accepted into the next re-verify
+    /// step (trusted-device/SMS code) without logging in again.
+    async fn start_reverify_from_account(
+        &self,
+        account: AppleAcct,
+        state: LoginState,
+        conn: Arc<BufferedApsConn>,
+        idms: Arc<IdmsAuthListener>,
+    ) -> std::result::Result<ReverifyStep, String> {
+        match state {
+            LoginState::LoggedIn => self.finish_reverify(&account).await,
+            LoginState::NeedsDevice2Fa => {
+                let handle = Self::start_device_reverify(&account, &conn, &idms)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "{APPLE_LOGIN_FAILED_PREFIX}: could not start device verification: {e:#}"
+                        )
+                    })?;
+                *self.pending_reverify.lock().await = Some(PendingReverify {
+                    account,
+                    conn,
+                    idms,
+                    stage: ReverifyStage::Device(Box::new(handle)),
+                });
+                Ok(ReverifyStep::NeedsDeviceCode)
+            }
+            LoginState::NeedsSms2FaVerification(body) => {
+                let body = vbody(&body).clone();
+                *self.pending_reverify.lock().await = Some(PendingReverify {
+                    account,
+                    conn,
+                    idms,
+                    stage: ReverifyStage::Sms(body),
+                });
+                Ok(ReverifyStep::NeedsSmsCode)
+            }
+            LoginState::NeedsSms2Fa => {
+                let (phones, maybe_state) = api::get_2fa_sms_opts(&account)
+                    .await
+                    .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?;
+                let body = match maybe_state {
+                    Some(RpLoginState::NeedsSMS2FAVerification(body)) => body,
+                    Some(other) => {
+                        return Err(format!(
+                            "Apple returned an unexpected SMS verification state: {:?}",
+                            map_state(other)
+                        ));
+                    }
+                    None => {
+                        let phone_id = phones
+                            .first()
+                            .map(|p| p.id)
+                            .ok_or_else(|| {
+                                "no trusted phone numbers for SMS verification".to_string()
+                            })?;
+                        match api::send_2fa_sms(None, &account, phone_id)
+                            .await
+                            .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?
+                        {
+                            RpLoginState::NeedsSMS2FAVerification(body) => body,
+                            other => {
+                                return Err(format!(
+                                    "Apple returned an unexpected SMS verification state: {:?}",
+                                    map_state(other)
+                                ));
+                            }
+                        }
+                    }
+                };
+                *self.pending_reverify.lock().await = Some(PendingReverify {
+                    account,
+                    conn,
+                    idms,
+                    stage: ReverifyStage::Sms(body),
+                });
+                Ok(ReverifyStep::NeedsSmsCode)
+            }
+            other => Err(format!(
+                "Apple requires a different verification step ({other:?}); enter your password to try again"
+            )),
+        }
     }
 }
 
@@ -1928,6 +2028,8 @@ impl Backend for RustpushBackend {
     }
 
     fn sign_out(&self) {
+        self.reverify_cancel();
+        *self.saved_reverify.lock().unwrap() = None;
         api::clear_session(&self.state_path);
     }
 
@@ -2452,6 +2554,44 @@ impl Backend for RustpushBackend {
         self.heal_6005(&imclient).await
     }
 
+    async fn reverify_resume(&self) -> std::result::Result<ReverifyStep, String> {
+        let saved = self.saved_reverify.lock().unwrap().take();
+        let Some((account, state)) = saved else {
+            return Ok(ReverifyStep::NeedsPassword);
+        };
+        let conn = self
+            .conn
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "no APS connection stored for this session".to_string())?;
+        let config = self
+            .config
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "no OS config stored for this session".to_string())?;
+        if self.anisette.lock().unwrap().is_none() {
+            let anisette = api::make_anisette(self.state_path.clone(), &config, conn.inner()).await;
+            *self.anisette.lock().unwrap() = Some(anisette);
+        }
+        let idms = api::make_idms(&conn).await;
+        match self
+            .start_reverify_from_account(account, state, conn, idms)
+            .await
+        {
+            Ok(step) => Ok(step),
+            Err(e) => {
+                log::warn!("reverify_resume: {e}");
+                if e.to_ascii_lowercase().contains("enter your password") {
+                    Ok(ReverifyStep::NeedsPassword)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     async fn reverify_with_password(
         &self,
         username: &str,
@@ -2475,6 +2615,7 @@ impl Backend for RustpushBackend {
 
         // Starting over with a password abandons any earlier pending code step.
         *self.pending_reverify.lock().await = None;
+        *self.saved_reverify.lock().unwrap() = None;
 
         let (account, state) = api::reauth(
             self.state_path.clone(),
@@ -2487,73 +2628,9 @@ impl Backend for RustpushBackend {
         .await
         .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?;
 
-        match state {
-            RpLoginState::LoggedIn => self.finish_reverify(&account).await,
-            RpLoginState::NeedsDevice2FA => {
-                let handle = Self::start_device_reverify(&account, &conn, &idms)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "{APPLE_LOGIN_FAILED_PREFIX}: could not start device verification: {e:#}"
-                        )
-                    })?;
-                *self.pending_reverify.lock().await = Some(PendingReverify {
-                    account,
-                    conn,
-                    idms,
-                    stage: ReverifyStage::Device(Box::new(handle)),
-                });
-                Ok(ReverifyStep::NeedsDeviceCode)
-            }
-            RpLoginState::NeedsSMS2FA | RpLoginState::NeedsSMS2FAVerification(_) => {
-                let (phones, maybe_state) = api::get_2fa_sms_opts(&account)
-                    .await
-                    .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?;
-                let body = match maybe_state {
-                    Some(RpLoginState::NeedsSMS2FAVerification(body)) => body,
-                    Some(other) => {
-                        return Err(format!(
-                            "Apple returned an unexpected SMS verification state: {:?}",
-                            map_state(other)
-                        ));
-                    }
-                    None => {
-                        let phone_id = phones
-                            .first()
-                            .map(|p| p.id)
-                            .ok_or_else(|| {
-                                "no trusted phone numbers for SMS verification".to_string()
-                            })?;
-                        match api::send_2fa_sms(None, &account, phone_id)
-                            .await
-                            .map_err(|e| format!("{APPLE_LOGIN_FAILED_PREFIX}: {e:#}"))?
-                        {
-                            RpLoginState::NeedsSMS2FAVerification(body) => body,
-                            other => {
-                                return Err(format!(
-                                    "Apple returned an unexpected SMS verification state: {:?}",
-                                    map_state(other)
-                                ));
-                            }
-                        }
-                    }
-                };
-                *self.pending_reverify.lock().await = Some(PendingReverify {
-                    account,
-                    conn,
-                    idms,
-                    stage: ReverifyStage::Sms(body),
-                });
-                Ok(ReverifyStep::NeedsSmsCode)
-            }
-            other => {
-                let mapped = map_state(other);
-                log::warn!("reverify_with_password: unexpected Apple login state: {mapped:?}");
-                Err(format!(
-                    "Apple returned an unexpected verification state: {mapped:?}"
-                ))
-            }
-        }
+        let state = map_state(state);
+        self.start_reverify_from_account(account, state, conn, idms)
+            .await
     }
 
     async fn reverify_submit_code(
@@ -2632,6 +2709,7 @@ impl Backend for RustpushBackend {
     }
 
     fn reverify_cancel(&self) {
+        *self.saved_reverify.lock().unwrap() = None;
         if let Ok(mut guard) = self.pending_reverify.try_lock() {
             if let Some(PendingReverify {
                 stage: ReverifyStage::Device(handle),

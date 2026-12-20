@@ -201,6 +201,8 @@ pub enum ReverifyStep {
     NeedsDeviceCode,
     /// Apple accepted the password and sent an SMS code.
     NeedsSmsCode,
+    /// No saved login is waiting on verification; ask the user for the password.
+    NeedsPassword,
 }
 
 /// Prefix of every backend error that means the Apple ID password login
@@ -473,6 +475,14 @@ pub trait Backend: Send + Sync {
     /// Used to prefill the re-auth dialog.
     async fn stored_apple_id(&self) -> Option<String> {
         None
+    }
+
+    /// Try to continue a re-verification from a saved-password login Apple
+    /// already accepted and left waiting on 2FA (avoids replaying the password
+    /// again, which Apple may reject/rate-limit). Returns `NeedsPassword` when
+    /// there is no such saved login waiting.
+    async fn reverify_resume(&self) -> std::result::Result<ReverifyStep, String> {
+        Ok(ReverifyStep::NeedsPassword)
     }
 
     /// Begin the in-app re-verification flow with a freshly typed password.

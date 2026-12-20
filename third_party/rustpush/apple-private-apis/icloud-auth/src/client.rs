@@ -226,13 +226,71 @@ pub struct AuthenticationExtras {
 //     }
 // }
 
+fn html_title(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let open_end = lower[start_tag..].find('>')? + start_tag + 1;
+    let close = lower[open_end..].find("</title>")? + open_end;
+    let title = text[open_end..close].trim();
+    (!title.is_empty()).then(|| title.chars().take(120).collect())
+}
+
 async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::Dictionary, crate::Error> {
-    let res = res?.text().await?;
-    let res: plist::Dictionary = plist::from_bytes(res.as_bytes())?;
-    let res: plist::Value = res.get("Response").unwrap().to_owned();
-    match res {
-        plist::Value::Dictionary(dict) => Ok(dict),
-        _ => Err(crate::Error::Parse),
+    let res = res?;
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = res.text().await?;
+    match plist::from_bytes::<plist::Dictionary>(text.as_bytes()) {
+        Ok(res) => {
+            let res: plist::Value = res.get("Response").ok_or(crate::Error::Parse)?.to_owned();
+            match res {
+                plist::Value::Dictionary(dict) => Ok(dict),
+                _ => Err(crate::Error::Parse),
+            }
+        }
+        Err(e) => {
+            let title = html_title(&text);
+            let preview: String = text
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+                .replace(['\n', '\r'], " ");
+            error!(
+                "GSA response HTTP {status} content-type={content_type:?} was not a plist: {e}; title={title:?}; body={preview}"
+            );
+            let trimmed = text.trim_start().to_ascii_lowercase();
+            if title.is_some()
+                || trimmed.starts_with("<html")
+                || trimmed.starts_with("<!doctype html")
+            {
+                let detail = match status.as_u16() {
+                    429 => "Apple is rate-limiting sign-in; wait a few minutes and try again."
+                        .to_string(),
+                    403 => {
+                        "Apple refused the sign-in request; wait a few minutes and try again."
+                            .to_string()
+                    }
+                    _ => match &title {
+                        Some(title) => format!(
+                            "Apple returned a web page (\"{title}\") instead of a sign-in response; wait a few minutes and try again."
+                        ),
+                        None => "Apple returned a web page instead of a sign-in response; wait a few minutes and try again."
+                            .to_string(),
+                    },
+                };
+                return Err(crate::Error::UnexpectedResponse {
+                    status: status.as_u16(),
+                    detail,
+                });
+            }
+            Err(crate::Error::PlistError(e))
+        }
     }
 }
 
@@ -1332,5 +1390,12 @@ mod tests {
             (3590..=3600).contains(&remaining),
             "PET with duration should use the header duration, got {remaining}s"
         );
+    }
+
+    #[test]
+    fn html_title_extracts_page_title_case_insensitively() {
+        let html = "<!DOCTYPE html><html><head><TITLE>Sign In Blocked</TITLE></head><body>hi</body></html>";
+        assert_eq!(html_title(html).as_deref(), Some("Sign In Blocked"));
+        assert_eq!(html_title("<html><body>no title</body></html>"), None);
     }
 }
