@@ -37,7 +37,7 @@ pub mod mmcsp {
 use std::collections::HashMap;
 use std::fmt::Debug;
 
-pub use icloud_auth::{DefaultAnisetteProvider, GenerateVerificationTokenRequest, default_provider, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber, AccountSession, SessionToken};
+pub use icloud_auth::{DefaultAnisetteProvider, GenerateVerificationTokenRequest, default_provider, default_provider_with_url, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber, AccountSession, SessionToken};
 
 pub use util::{DebugRwLock, DebugMutex};
 use activation::ActivationInfo;

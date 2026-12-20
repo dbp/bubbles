@@ -5,7 +5,7 @@ mod client;
 use std::fmt::Display;
 
 pub use client::{AppleAccount, LoginState, TrustedPhoneNumber, AuthenticationExtras, VerifyBody, CircleSendMessage, GenerateVerificationTokenRequest, AccountSession, SessionToken};
-pub use omnisette::{LoginClientInfo, default_provider, ArcAnisetteClient, DefaultAnisetteProvider};
+pub use omnisette::{LoginClientInfo, default_provider, default_provider_with_url, ArcAnisetteClient, DefaultAnisetteProvider};
 
 
 

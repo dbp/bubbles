@@ -21,7 +21,7 @@ use anyhow::anyhow;
 #[cfg(not(target_os = "android"))]
 use keystore::software::{SoftwareEncryptor, SoftwareKeystore};
 use keystore::{AesKeystoreKey, EcCurve, EcKeystoreKey, EncryptMode, KeystoreAccessRules, KeystoreDigest, KeystoreEncryptKey, KeystorePadding, RsaKey, init_keystore, keystore};
-pub use rustpush::{default_provider, ArcAnisetteClient, LoginClientInfo, DefaultAnisetteProvider};
+pub use rustpush::{default_provider, default_provider_with_url, ArcAnisetteClient, LoginClientInfo, DefaultAnisetteProvider};
 use log::{debug, error, info, warn};
 use plist::{Data, Dictionary};
 pub use plist::Value;
@@ -418,8 +418,35 @@ pub async fn setup_push(config: &JoinedOSConfig, identity: &IDSNGMIdentity, stat
 
 pub async fn make_anisette(path: String, config: &JoinedOSConfig, conn: &APSConnection) -> ArcAnisetteClient<DefaultAnisetteProvider> {
     let dir = PathBuf::from_str(&path).unwrap();
+    let info = get_login_config(&dir, config, conn).await;
+    match configured_anisette_url(&dir) {
+        Some(url) => {
+            info!("using anisette server {url}");
+            default_provider_with_url(info, dir.join("anisette_test"), &url)
+        }
+        None => default_provider(info, dir.join("anisette_test")),
+    }
+}
 
-    default_provider(get_login_config(&dir, config, conn).await, dir.join("anisette_test"))
+/// The anisette server URL from `BUBBLES_ANISETTE_URL` or the `anisette_url`
+/// line in `<state_dir>/config`, if set to a valid http(s) base URL.
+fn configured_anisette_url(state_dir: &Path) -> Option<String> {
+    let env_url = std::env::var("BUBBLES_ANISETTE_URL").ok();
+    let config = crate::sync::read_config(&state_dir.join(crate::sync::CONFIG_FILENAME));
+    pick_anisette_url(env_url, &config.anisette_url)
+}
+
+fn pick_anisette_url(env_url: Option<String>, config_url: &str) -> Option<String> {
+    let raw = env_url
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| (!config_url.trim().is_empty()).then_some(config_url.to_string()))?;
+    let normalized = raw.trim().trim_end_matches('/');
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        Some(normalized.to_string())
+    } else {
+        warn!("ignoring invalid anisette server URL {normalized:?}");
+        None
+    }
 }
 
 pub fn subscribe_conn(conn: &Arc<BufferedApsConn>) -> broadcast::Receiver<APSMessage> {
@@ -1099,5 +1126,24 @@ mod account_session_tests {
         std::fs::write(&session_file, b"session").unwrap();
         clear_session(&path);
         assert!(!session_file.exists());
+    }
+
+    #[test]
+    fn anisette_url_picks_env_then_config_and_validates_scheme() {
+        assert_eq!(
+            pick_anisette_url(Some(" http://studio:6969/ ".into()), "").as_deref(),
+            Some("http://studio:6969")
+        );
+        assert_eq!(
+            pick_anisette_url(Some("".into()), "https://ani.example/").as_deref(),
+            Some("https://ani.example")
+        );
+        assert_eq!(
+            pick_anisette_url(Some("http://env:6969".into()), "http://config:6969").as_deref(),
+            Some("http://env:6969")
+        );
+        assert_eq!(pick_anisette_url(None, ""), None);
+        assert_eq!(pick_anisette_url(None, "studio:6969"), None);
+        assert_eq!(pick_anisette_url(Some("ftp://studio".into()), ""), None);
     }
 }

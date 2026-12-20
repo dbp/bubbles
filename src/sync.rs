@@ -862,6 +862,9 @@ pub struct BubblesConfig {
     pub sync_existing_chats_only: bool,
     /// How far back the initial iCloud scan stores messages.
     pub import_history: HistoryWindow,
+    /// Base URL of the anisette-v3 server to use instead of the built-in
+    /// default (e.g. `http://studio:6969`). Empty uses the default.
+    pub anisette_url: String,
 }
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -928,6 +931,7 @@ impl BubblesConfig {
             // otherwise.
             sync_existing_chats_only: false,
             import_history: HistoryWindow::DEFAULT,
+            anisette_url: String::new(),
         }
     }
 }
@@ -957,6 +961,7 @@ pub fn read_config(path: &Path) -> BubblesConfig {
                         config.import_history = window;
                     }
                 }
+                "anisette_url" => config.anisette_url = value.to_string(),
                 // Other keys are ignored (forward-compat).
                 _ => {}
             }
@@ -969,10 +974,11 @@ pub fn read_config(path: &Path) -> BubblesConfig {
 /// Write the config to `path`. Overwrites existing file.
 pub fn write_config(path: &Path, config: &BubblesConfig) -> io::Result<()> {
     let contents = format!(
-        "cloud_sync_enabled={}\nsync_existing_chats_only={}\nimport_history={}\n",
+        "cloud_sync_enabled={}\nsync_existing_chats_only={}\nimport_history={}\nanisette_url={}\n",
         config.cloud_sync_enabled,
         config.sync_existing_chats_only,
-        config.import_history.to_config()
+        config.import_history.to_config(),
+        config.anisette_url
     );
     fs::write(path, contents)
 }
@@ -2293,17 +2299,20 @@ mod tests {
             cloud_sync_enabled: true,
             sync_existing_chats_only: true,
             import_history: HistoryWindow::DEFAULT,
+            anisette_url: "http://studio:6969".to_string(),
         };
         write_config(&path, &config).unwrap();
         let loaded = read_config(&path);
         assert!(loaded.cloud_sync_enabled);
         assert!(loaded.sync_existing_chats_only);
+        assert_eq!(loaded.anisette_url, "http://studio:6969");
 
         std::fs::write(&path, "cloud_sync_enabled=true\n").unwrap();
         let legacy = read_config(&path);
         assert!(legacy.cloud_sync_enabled);
         assert!(!legacy.sync_existing_chats_only);
         assert_eq!(legacy.import_history, HistoryWindow::DEFAULT);
+        assert_eq!(legacy.anisette_url, "");
     }
 
     /// Pin: every Settings choice round-trips, and a bad value keeps the

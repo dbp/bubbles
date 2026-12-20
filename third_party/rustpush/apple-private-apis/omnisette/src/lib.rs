@@ -84,12 +84,28 @@ pub trait AnisetteProvider {
 #[cfg(all(not(target_os = "macos"), feature = "remote-anisette-v3"))]
 pub type DefaultAnisetteProvider = RemoteAnisetteProviderV3;
 #[cfg(all(not(target_os = "macos"), feature = "remote-anisette-v3"))]
-pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClient<DefaultAnisetteProvider> {
+pub fn default_provider_with_url(
+    info: LoginClientInfo,
+    path: PathBuf,
+    url: &str,
+) -> ArcAnisetteClient<DefaultAnisetteProvider> {
     Arc::new(Mutex::new(AnisetteClient::new(RemoteAnisetteProviderV3::new(
-        DEFAULT_ANISETTE_URL_V3.to_string(),
+        url.trim_end_matches('/').to_string(),
         info,
-        path
+        path,
     ))))
+}
+#[cfg(all(not(target_os = "macos"), feature = "remote-anisette-v3"))]
+pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClient<DefaultAnisetteProvider> {
+    default_provider_with_url(info, path, DEFAULT_ANISETTE_URL_V3)
+}
+#[cfg(not(all(not(target_os = "macos"), feature = "remote-anisette-v3")))]
+pub fn default_provider_with_url(
+    info: LoginClientInfo,
+    path: PathBuf,
+    _url: &str,
+) -> ArcAnisetteClient<DefaultAnisetteProvider> {
+    default_provider(info, path)
 }
 
 #[cfg(all(not(target_os = "macos"), feature = "remote-clearadi"))]

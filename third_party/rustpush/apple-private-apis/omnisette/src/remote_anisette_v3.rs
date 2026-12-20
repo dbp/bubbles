@@ -288,7 +288,7 @@ impl AnisetteClient {
         let end_provisioning_url = urls.get("midFinishProvisioning").unwrap().as_string().unwrap();
         debug!("Got provisioning urls: {} and {}", start_provisioning_url, end_provisioning_url);
 
-        let provision_ws_url = format!("{}/v3/provisioning_session", self.url).replace("https://", "wss://");
+        let provision_ws_url = provisioning_ws_url(&self.url);
         let (mut connection, _) = connect_async(&provision_ws_url).await?;
 
 
@@ -384,6 +384,17 @@ impl AnisetteClient {
 }
 
 
+fn provisioning_ws_url(base_url: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    if let Some(rest) = base_url.strip_prefix("https://") {
+        format!("wss://{rest}/v3/provisioning_session")
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        format!("ws://{rest}/v3/provisioning_session")
+    } else {
+        format!("{base_url}/v3/provisioning_session")
+    }
+}
+
 pub struct RemoteAnisetteProviderV3 {
     client_url: String,
     client: Option<AnisetteClient>,
@@ -395,7 +406,7 @@ pub struct RemoteAnisetteProviderV3 {
 impl RemoteAnisetteProviderV3 {
     pub fn new(url: String, info: LoginClientInfo, configuration_path: PathBuf) -> RemoteAnisetteProviderV3 {
         RemoteAnisetteProviderV3 {
-            client_url: url,
+            client_url: url.trim_end_matches('/').to_string(),
             client: None,
             state: None,
             configuration_path,
@@ -445,6 +456,23 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
             },
         };
         Ok(data.get_headers())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provisioning_ws_url;
+
+    #[test]
+    fn provisioning_ws_url_maps_http_and_https_schemes() {
+        assert_eq!(
+            provisioning_ws_url("https://ani.sidestore.io"),
+            "wss://ani.sidestore.io/v3/provisioning_session"
+        );
+        assert_eq!(
+            provisioning_ws_url("http://studio:6969/"),
+            "ws://studio:6969/v3/provisioning_session"
+        );
     }
 }
 
