@@ -45,6 +45,8 @@ pub fn parse_reply_target(raw: &str) -> Option<(String, String)> {
 /// * `Ingest::Tapback` – when the protobuf carries a tapback reaction code
 ///   (2000..=2005 or 3000..=3005) and a target GUID.
 /// * `Ingest::Message` – when the protobuf has a `text` field.
+/// * `Ingest::MessageSpam` – when Apple flagged the record as spam; the sync
+///   hides it (and removes any stored copy) instead of storing it.
 /// * `Ingest::Ignored` – for any record we can't represent (no text, not a tapback).
 ///
 /// `my_handles` is used (case-insensitively) as a secondary `is_from_me` signal.
@@ -55,6 +57,9 @@ pub fn cloud_message_to_ingest(
     my_handles: &[String],
     chat_map: &HashMap<String, CloudChat>,
 ) -> Ingest {
+    if cm.flags.contains(MessageFlags::IS_SPAM) {
+        return Ingest::MessageSpam { guid: cm.guid };
+    }
     let proto: &MessageProto = &cm.msg_proto;
     let from_me = is_from_me(&cm.flags, &cm.sender, my_handles);
     // Apple stores handles bare ("+12345", "alice@example.com"); the push
@@ -327,6 +332,9 @@ pub struct ProcessPageResult {
     /// CloudKit `msgType` (0 is an ordinary message; other types, such as
     /// group membership changes, keep something else in `msgProto`).
     pub skipped_by_type: std::collections::BTreeMap<i64, usize>,
+    /// Records Apple flagged as spam; any stored copy was removed and the
+    /// record was not stored.
+    pub spam_hidden: usize,
 }
 
 /// Process one page of CloudKit sync results: translate each `CloudMessage`
@@ -358,6 +366,7 @@ pub async fn process_sync_page(
         let read_elsewhere = cm.flags.contains(MessageFlags::IS_READ);
         let msg_type = cm.r#type;
         let ingest = cloud_message_to_ingest(cm, my_handles, chat_map);
+        let is_spam = matches!(ingest, Ingest::MessageSpam { .. });
         let read_receipt = match &ingest {
             Ingest::Message(m) if read_elsewhere && !m.is_from_me => Some((m.guid.clone(), m.date)),
             Ingest::Tapback(t) if read_elsewhere && !t.is_from_me => Some((t.guid.clone(), t.date)),
@@ -389,7 +398,8 @@ pub async fn process_sync_page(
             Ingest::Tapback(t) => Some(t.date),
             Ingest::LinkPreview(_) | Ingest::Receipt(_) | Ingest::SendFailed { .. }
             | Ingest::Edited { .. } | Ingest::Attachments { .. } | Ingest::CloudRecordSeen { .. }
-            | Ingest::CloudRecordDeleted { .. } | Ingest::Ignored(_) => None,
+            | Ingest::CloudRecordDeleted { .. } | Ingest::MessageSpam { .. }
+            | Ingest::Ignored(_) => None,
         };
 
         // Ignored records don't count.
@@ -403,6 +413,9 @@ pub async fn process_sync_page(
             // Still count it as processed and check the cap — we don't
             // want to retry indefinitely on a persistent error.
         } else {
+            if is_spam {
+                result.spam_hidden += 1;
+            }
             if let Some(guid) = stored_guid.filter(|g| *g != record_id) {
                 if let Err(e) = store
                     .apply(Ingest::CloudRecordSeen { record_id: record_id.clone(), guid })
@@ -420,7 +433,9 @@ pub async fn process_sync_page(
             }
         }
 
-        result.count += 1;
+        if !is_spam {
+            result.count += 1;
+        }
         if let Some(d) = date {
             if d < cutoff_ms {
                 result.any_older_than_cutoff = true;
@@ -583,6 +598,9 @@ pub struct SyncResult {
     /// Records skipped as neither a message nor a tapback, by `msgType`
     /// (see [`ProcessPageResult::skipped_by_type`]).
     pub skipped_by_type: std::collections::BTreeMap<i64, usize>,
+    /// Records Apple flagged as spam; any stored copy was removed and the
+    /// record was not stored.
+    pub spam_hidden: usize,
     /// CloudKit fields that did not match their schema and were read as
     /// empty during this session (counted by `cloudkit_proto`; their bytes
     /// are never logged).
@@ -672,6 +690,7 @@ pub async fn sync_once(
         .await;
         result.messages_processed += page_result.count;
         result.add_skipped(&page_result);
+        result.spam_hidden += page_result.spam_hidden;
 
         if page_result.any_older_than_cutoff {
             result.cap_hit = true;
@@ -1665,6 +1684,35 @@ mod tests {
         }
     }
 
+    // 5b. Spam record => hidden, not a message
+    #[test]
+    fn test_spam_record_is_hidden() {
+        let cm = CloudMessage {
+            guid: "spam-guid".into(),
+            sender: "friend@example.com".into(),
+            chat_id: "chat-abc".into(),
+            service: "iMessage".into(),
+            time: 0,
+            msg_proto: GZipWrapper(MessageProto {
+                text: Some("buy now".into()),
+                ..Default::default()
+            }),
+            flags: MessageFlags::IS_FINISHED | MessageFlags::IS_SPAM,
+            ..Default::default()
+        };
+
+        let result = cloud_message_to_ingest(
+            cm,
+            &["me@example.com".to_string()],
+            &HashMap::new(),
+        );
+
+        match result {
+            Ingest::MessageSpam { guid } => assert_eq!(guid, "spam-guid"),
+            other => panic!("expected Ingest::MessageSpam, got {:?}", other),
+        }
+    }
+
     // 6. Non-tapback, non-message record => ignored
     #[test]
     fn test_ignored_record() {
@@ -1813,6 +1861,70 @@ mod tests {
             result.skipped_by_type,
             std::collections::BTreeMap::from([(0, 1), (1, 1)])
         );
+    }
+
+    /// Pin: records Apple flags as spam are never stored, and a spam record
+    /// for a guid already stored (e.g. one that arrived live first) removes
+    /// the stored copy and its emptied chat.
+    #[tokio::test]
+    async fn process_sync_page_hides_spam_and_removes_stored_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("db.sqlite")).await.unwrap();
+        let now = now_apple_ns();
+        let in_chat = |guid: &str, handle: &str| {
+            let mut cm = make_cm(guid, handle, "hi", now);
+            cm.chat_id = format!("iMessage;-;{handle}");
+            cm.destination_caller_id = "me@example.com".into();
+            cm
+        };
+
+        let mut first: HashMap<String, CloudMessage> = HashMap::new();
+        first.insert("rec-spam".into(), in_chat("spam", "+15550123"));
+        first.insert("rec-keep".into(), in_chat("keep", "+15550124"));
+        let first_result = process_sync_page(
+            first,
+            &["mailto:me@example.com".to_string()],
+            &HashMap::new(),
+            &store,
+            i64::MIN,
+            None,
+        )
+        .await;
+        assert_eq!(first_result.count, 2);
+
+        let mut flagged = in_chat("spam", "+15550123");
+        flagged.flags |= MessageFlags::IS_SPAM;
+        let mut fresh_spam = in_chat("fresh-spam", "+15550125");
+        fresh_spam.flags |= MessageFlags::IS_SPAM;
+
+        let mut second: HashMap<String, CloudMessage> = HashMap::new();
+        second.insert("rec-spam".into(), flagged);
+        second.insert("rec-fresh".into(), fresh_spam);
+        second.insert("rec-new".into(), in_chat("new", "+15550126"));
+        let result = process_sync_page(
+            second,
+            &["mailto:me@example.com".to_string()],
+            &HashMap::new(),
+            &store,
+            i64::MIN,
+            None,
+        )
+        .await;
+
+        assert_eq!(result.count, 1, "only the ordinary new message counts");
+        assert_eq!(result.spam_hidden, 2);
+        assert_eq!(result.filtered, 0);
+
+        let chats = store.chats().await.unwrap();
+        assert_eq!(chats.len(), 2, "the emptied spam chat was dropped");
+        let mut guids = Vec::new();
+        for chat in chats {
+            for m in store.messages_from(chat.id, None).await.unwrap() {
+                guids.push(m.guid);
+            }
+        }
+        guids.sort();
+        assert_eq!(guids, vec!["keep".to_string(), "new".to_string()]);
     }
 
     #[tokio::test]
@@ -2393,6 +2505,11 @@ mod tests {
         assert!(scan_is_outdated(&old));
         assert!(needs_rescan(&old, HistoryWindow::Everything, now));
         assert!(needs_rescan(&scanned_cursor_v0_default(), HistoryWindow::DEFAULT, now));
+
+        let mut v3 = scanned_cursor(Some(i64::MIN));
+        v3.scan_version = 3;
+        assert!(scan_is_outdated(&v3), "a v3 scan stored spam and is redone once");
+        assert!(needs_rescan(&v3, HistoryWindow::Everything, now));
 
         reset_message_scan(&mut old);
         assert!(!needs_rescan(&old, HistoryWindow::Everything, now), "a reset scan starts fresh");
@@ -3085,8 +3202,9 @@ pub struct SyncCursor {
 /// 1: group messages keyed by group id (before, they were filed under the
 /// sender's 1:1). 2: iCloud's read state applied (before, every synced
 /// incoming message without a later reply showed as unread). 3: inline
-/// replies keep the message they answer (before, it was dropped).
-pub const SCAN_VERSION: u32 = 3;
+/// replies keep the message they answer (before, it was dropped). 4: records
+/// Apple flagged as spam are hidden (before, they were stored).
+pub const SCAN_VERSION: u32 = 4;
 
 /// The initial scan ran with an older [`SCAN_VERSION`].
 pub fn scan_is_outdated(cursor: &SyncCursor) -> bool {
@@ -3352,7 +3470,10 @@ pub async fn sync_messages_with_cursor(
         for (record_id, record) in page {
             match record {
                 Some(cm) => {
-                    if scanning && apple_time_to_unix_ms(cm.time) < apply_since_ms {
+                    if scanning
+                        && !cm.flags.contains(MessageFlags::IS_SPAM)
+                        && apple_time_to_unix_ms(cm.time) < apply_since_ms
+                    {
                         skipped += 1;
                         continue;
                     }
@@ -3383,6 +3504,7 @@ pub async fn sync_messages_with_cursor(
         result.messages_processed += page_result.count;
         result.add_skipped(&page_result);
         result.filtered += page_result.filtered;
+        result.spam_hidden += page_result.spam_hidden;
         result.scanned += skipped;
         cursor.records_scanned += (skipped + live_count + tombstone_count) as u64;
 
@@ -3718,6 +3840,105 @@ mod cursor_sync_tests {
         assert_eq!(stored_guids(&store).await, vec!["late".to_string()]);
         assert_eq!(cursor.messages_token_bytes(), Some(b"t9".to_vec()));
         assert_eq!(*mock.message_tokens_seen.lock().await, vec![Some(b"t8".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn incremental_run_hides_spam_and_removes_stored_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("db.sqlite")).await.unwrap();
+        store
+            .apply(Ingest::Message(IncomingMessage {
+                guid: "spam-guid".into(),
+                chat: ChatRef {
+                    participants: vec![
+                        "tel:+12345".into(),
+                        "mailto:me@icloud.com".into(),
+                    ],
+                    display_name: None,
+                    service: Some("iMessage".into()),
+                },
+                sender: Some("tel:+12345".into()),
+                text: Some("buy now".into()),
+                date: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let mut spam = cm("spam-guid", hours_ago_ns(1));
+        spam.flags |= MessageFlags::IS_SPAM;
+        let mock = CursorMock::new(
+            vec![page(vec![("r-spam", Some(spam))], b"t1", 3)],
+            vec![],
+        );
+        let mut cursor = SyncCursor {
+            messages_complete: true,
+            ..Default::default()
+        };
+
+        let result =
+            sync_messages_with_cursor(
+                &mock,
+                &store,
+                &SyncScope { my_handles: &[], chat_map: &HashMap::new(), existing_chats: None },
+                &mut cursor,
+                i64::MIN,
+                |_| {},
+            )
+            .await;
+
+        assert_eq!(result.spam_hidden, 1);
+        assert_eq!(result.messages_processed, 0);
+        assert!(stored_guids(&store).await.is_empty(), "stored spam copy is removed");
+        assert!(store.chats().await.unwrap().is_empty(), "emptied spam chat is dropped");
+        assert_eq!(cursor.records_scanned, 1);
+    }
+
+    #[tokio::test]
+    async fn scan_hides_old_spam_even_outside_the_import_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("db.sqlite")).await.unwrap();
+        store
+            .apply(Ingest::Message(IncomingMessage {
+                guid: "old-spam".into(),
+                chat: ChatRef {
+                    participants: vec![
+                        "tel:+12345".into(),
+                        "mailto:me@icloud.com".into(),
+                    ],
+                    display_name: None,
+                    service: Some("iMessage".into()),
+                },
+                sender: Some("tel:+12345".into()),
+                text: Some("old spam".into()),
+                date: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let mut spam = cm("old-spam", hours_ago_ns(24 * 30));
+        spam.flags |= MessageFlags::IS_SPAM;
+        let mock = CursorMock::new(
+            vec![page(vec![("r-old-spam", Some(spam))], b"t1", 3)],
+            vec![],
+        );
+        let mut cursor = SyncCursor::default();
+        let window = hours_ago_ns(48) / 1_000_000 + 978_307_200_000;
+
+        let result = sync_messages_with_cursor(
+            &mock,
+            &store,
+            &SyncScope { my_handles: &[], chat_map: &HashMap::new(), existing_chats: None },
+            &mut cursor,
+            window,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(result.spam_hidden, 1);
+        assert_eq!(result.messages_processed, 0);
+        assert!(stored_guids(&store).await.is_empty(), "previously stored spam is removed");
+        assert!(cursor.messages_complete);
+        assert_eq!(cursor.records_scanned, 1);
     }
 
     #[tokio::test]

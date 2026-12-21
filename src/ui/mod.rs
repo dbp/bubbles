@@ -587,7 +587,7 @@ impl CatchUp {
         } else {
             let _ = self.notify.send(RecvEvent::SyncClean).await;
         }
-        if result.messages_processed > 0 || result.deleted > 0 {
+        if result.messages_processed > 0 || result.deleted > 0 || result.spam_hidden > 0 {
             let _ = self.notify.send(RecvEvent::Applied).await;
         }
     }

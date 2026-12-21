@@ -753,6 +753,7 @@ pub fn apply_blocking(c: &mut Connection, ingest: Ingest) -> rusqlite::Result<()
             )?;
         }
         Ingest::CloudRecordDeleted { record_id } => delete_cloud_record(&tx, &record_id)?,
+        Ingest::MessageSpam { guid } => delete_message_by_guid(&tx, &guid)?,
         Ingest::Ignored(_) => {}
     }
     tx.commit()
@@ -773,7 +774,13 @@ fn delete_cloud_record(c: &Connection, record_id: &str) -> rusqlite::Result<()> 
         )
         .optional()?
         .unwrap_or_else(|| record_id.to_string());
-    c.execute("DELETE FROM cloud_record WHERE record_id = ?1", params![record_id])?;
+    delete_message_by_guid(c, &guid)
+}
+
+/// Removes a stored message, its reactions and link previews, and its
+/// CloudKit record mappings; drops the chat when it is left empty.
+fn delete_message_by_guid(c: &Connection, guid: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM cloud_record WHERE guid = ?1", params![guid])?;
 
     let chat_id: Option<i64> = c
         .query_row(
@@ -1953,6 +1960,69 @@ mod tests {
             .collect();
         assert_eq!(left, vec!["M-B1".to_string()]);
         assert_eq!(chats[0].last_message_date, Some(2000), "chat date recomputed after the delete");
+    }
+
+    /// Pin: a CloudKit record Apple flags as spam removes any stored copy by
+    /// its guid (even when the CloudKit record name differs from the guid),
+    /// taking its reactions, link previews, record mappings and empty chat.
+    #[test]
+    fn spam_record_removes_stored_copy_by_guid() {
+        let mut c = db();
+        apply_blocking(&mut c, Ingest::Message(msg("M-S", 1000))).unwrap();
+        apply_blocking(
+            &mut c,
+            Ingest::CloudRecordSeen { record_id: "rec-S".into(), guid: "M-S".into() },
+        )
+        .unwrap();
+        apply_blocking(
+            &mut c,
+            Ingest::Tapback(Tapback {
+                guid: "T-S".into(),
+                chat: chat_1to1(),
+                sender: Some("mailto:asd@icloud.com".into()),
+                is_from_me: false,
+                date: 1001,
+                associated_guid: "M-S".into(),
+                associated_part: None,
+                associated_type: 2000,
+            }),
+        )
+        .unwrap();
+        apply_blocking(
+            &mut c,
+            Ingest::LinkPreview(MessageLinkPreview {
+                message_guid: "M-S".into(),
+                part_idx: 0,
+                url: Some("https://example.com".into()),
+                original_url: None,
+                title: Some("Example".into()),
+                summary: None,
+                image_path: None,
+                image_width: None,
+                image_height: None,
+                is_placeholder: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(query_chats(&c).unwrap().len(), 1);
+
+        apply_blocking(&mut c, Ingest::MessageSpam { guid: "M-nope".into() }).unwrap();
+        assert_eq!(query_chats(&c).unwrap().len(), 1, "unknown guid is a no-op");
+
+        apply_blocking(&mut c, Ingest::MessageSpam { guid: "M-S".into() }).unwrap();
+        assert!(query_chats(&c).unwrap().is_empty(), "empty chat is dropped");
+        let messages: i64 = c
+            .query_row("SELECT COUNT(*) FROM message WHERE guid IN ('M-S', 'T-S')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, 0, "message and its reaction are deleted");
+        let previews: i64 = c
+            .query_row("SELECT COUNT(*) FROM message_link_preview WHERE message_guid = 'M-S'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(previews, 0, "link preview is deleted");
+        let mappings: i64 = c
+            .query_row("SELECT COUNT(*) FROM cloud_record WHERE guid = 'M-S'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mappings, 0, "record mapping is cleaned up");
     }
 
     #[test]

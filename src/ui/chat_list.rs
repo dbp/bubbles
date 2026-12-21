@@ -1033,6 +1033,7 @@ impl super::Ui {
             {
                 let backend = self.backend.clone();
                 let store = self.store.clone();
+                let ui = self.clone();
                 let status_label = sync_now_status.clone();
                 let button = sync_now_button.clone();
                 let sync_banner = self.sync_banner.clone();
@@ -1042,6 +1043,7 @@ impl super::Ui {
                     status_label.set_text("Syncing…");
                     let backend = backend.clone();
                     let store = store.clone();
+                    let ui = ui.clone();
                     let status_label = status_label.clone();
                     let button = button.clone();
                     let sync_banner = sync_banner.clone();
@@ -1096,6 +1098,7 @@ impl super::Ui {
                         let _ = tx.send(result);
                     });
                     let sync_banner_ui = sync_banner.clone();
+                    let ui_refresh = ui.clone();
                     glib::spawn_future_local(async move {
                         let result = match rx.await {
                             Ok(r) => r,
@@ -1114,11 +1117,18 @@ impl super::Ui {
                             None => Ok(r),
                         });
                         let summary = match result {
-                            Ok(sync_result) => match sync_result.messages_processed {
-                                0 => "No new messages".to_string(),
-                                1 => "Synced 1 message".to_string(),
-                                n => format!("Synced {n} messages"),
-                            },
+                            Ok(sync_result) => {
+                                let base = match sync_result.messages_processed {
+                                    0 => "No new messages".to_string(),
+                                    1 => "Synced 1 message".to_string(),
+                                    n => format!("Synced {n} messages"),
+                                };
+                                match sync_result.spam_hidden {
+                                    0 => base,
+                                    1 => format!("{base} (1 hidden as spam)"),
+                                    n => format!("{base} ({n} hidden as spam)"),
+                                }
+                            }
                             Err(e) => {
                                 log::error!("manual sync: {e}");
                                 status_label.set_text(&format!("Sync failed: {e}"));
@@ -1143,6 +1153,7 @@ impl super::Ui {
                         status_label.set_text(&summary);
                         log::info!("manual sync: {summary}");
                         button.set_sensitive(true);
+                        ui_refresh.schedule_refresh();
                     });
                 });
             }

@@ -176,6 +176,11 @@ pub enum Ingest {
     /// device. Removes the message, its reactions and previews, and the chat
     /// itself once nothing is left in it. Unknown records are a no-op.
     CloudRecordDeleted { record_id: String },
+    /// A CloudKit record Apple flagged as spam. Any copy already stored
+    /// (for example one that arrived live before the flag synced) is removed
+    /// with its reactions and previews, and its chat once nothing is left in
+    /// it. Unknown guids are a no-op.
+    MessageSpam { guid: String },
     /// A recognized-but-unstored control event; the &str names the variant.
     #[allow(dead_code)]
     Ignored(&'static str),
