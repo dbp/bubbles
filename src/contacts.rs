@@ -229,6 +229,21 @@ pub fn chat_display_title(
     my_handles: &[String],
     contacts: &[Contact],
 ) -> String {
+    title(chat, my_handles, contacts, false)
+}
+
+/// [`chat_display_title`] for the sidebar's narrow rows, where an unnamed
+/// group lists its members by first name: "Alice, Bob, +15555550100".
+pub fn chat_list_title(chat: &ChatSummary, my_handles: &[String], contacts: &[Contact]) -> String {
+    title(chat, my_handles, contacts, true)
+}
+
+fn title(
+    chat: &ChatSummary,
+    my_handles: &[String],
+    contacts: &[Contact],
+    group_first_names: bool,
+) -> String {
     // 1. custom_name (trimmed non-empty check)
     if let Some(name) = &chat.custom_name {
         let trimmed = name.trim();
@@ -255,9 +270,15 @@ pub fn chat_display_title(
 
     // 3. Non-self participants → contact name, else pretty_addr, joined
     if !non_self.is_empty() {
+        let first_names = group_first_names && non_self.len() > 1;
         return non_self
             .iter()
             .map(|a| match find_contact(contacts, a) {
+                Some(contact) if first_names => contact
+                    .display_name
+                    .split_whitespace()
+                    .next()
+                    .map_or_else(|| pretty_addr(a), str::to_string),
                 Some(contact) if !contact.display_name.is_empty() => contact.display_name.clone(),
                 _ => pretty_addr(a),
             })
@@ -424,8 +445,8 @@ pub async fn refresh_and_collect(
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_avatar_bytes, chat_display_title, contact_matches_address, find_contact,
-        participant_display_name, refresh_cache, search_contacts,
+        chat_avatar_bytes, chat_display_title, chat_list_title, contact_matches_address,
+        find_contact, participant_display_name, refresh_cache, search_contacts,
     };
     use crate::store::{ChatSummary, Contact, ContactAddress, Store};
     use async_trait::async_trait;
@@ -994,6 +1015,56 @@ mod tests {
             chat_display_title(&with_stranger, &my_handles, &contacts),
             "Alice, +16175550199, Bob",
         );
+    }
+
+    #[test]
+    fn list_title_names_group_members_by_first_name() {
+        let contact = |uid: &str, name: &str, address: &str| Contact {
+            uid: uid.into(),
+            display_name: name.into(),
+            avatar: None,
+            addresses: vec![ContactAddress {
+                value: address.into(),
+                kind: if address.starts_with("tel:") { "phone" } else { "email" }.into(),
+            }],
+        };
+        let contacts = vec![
+            contact("c1", "Amy Littlefield", "tel:+15555550100"),
+            contact("c2", "Bob Smith", "mailto:bob@example.com"),
+        ];
+        let my_handles = vec!["mailto:me@x.com".to_string()];
+        let group = ChatSummary {
+            id: 0,
+            key: "chat-key".into(),
+            display_name: None,
+            is_group: true,
+            service: None,
+            last_message_date: None,
+            participants: vec![
+                "mailto:me@x.com".into(),
+                "tel:+15555550100".into(),
+                "mailto:bob@example.com".into(),
+                "tel:+16175550199".into(),
+            ],
+            unread: 0,
+            custom_name: None,
+            custom_avatar_path: None,
+        };
+        assert_eq!(chat_list_title(&group, &my_handles, &contacts), "Amy, Bob, +16175550199");
+        assert_eq!(
+            chat_display_title(&group, &my_handles, &contacts),
+            "Amy Littlefield, Bob Smith, +16175550199",
+        );
+
+        let one_to_one = ChatSummary {
+            is_group: false,
+            participants: vec!["mailto:me@x.com".into(), "tel:+15555550100".into()],
+            ..group.clone()
+        };
+        assert_eq!(chat_list_title(&one_to_one, &my_handles, &contacts), "Amy Littlefield");
+
+        let named = ChatSummary { display_name: Some("Book Club".into()), ..group };
+        assert_eq!(chat_list_title(&named, &my_handles, &contacts), "Book Club");
     }
 
     #[test]

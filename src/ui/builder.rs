@@ -454,7 +454,7 @@ pub(super) fn build_preview_bubble() -> gtk::Widget {
 /// these only for the rows on screen (binding them as they scroll in), so a
 /// long chat history costs nothing to show.
 pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
-    let title = chat_title(c, &ui.handles, &ui.contacts.borrow());
+    let title = crate::contacts::chat_list_title(c, &ui.handles, &ui.contacts.borrow());
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.add_css_class("navigation-sidebar-row");
     if ui.chat_selection.borrow().is_selected(c.id) {
