@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use crate::store::{ChatSummary, Contact, Store};
+use crate::store::{ChatSummary, Contact, ContactAddress, Store};
 use async_trait::async_trait;
 
 // ---------------------------------------------------------------------------
@@ -60,50 +60,39 @@ fn email_eq(query_lower: &str, addr: &str) -> bool {
     }
 }
 
-/// True when either digit string is a suffix of the other. Compares digits
-/// directly from the string ends so phone lookups allocate nothing.
-fn phone_digits_match(addr: &str, query_digits: &str) -> bool {
-    let mut matched = 0usize;
-    let mut complete = true;
-    let mut qi = query_digits.len();
-    for c in addr.chars().rev().filter(|c| c.is_ascii_digit()) {
-        if qi == 0 {
-            complete = false;
-            break;
-        }
-        if query_digits.as_bytes()[qi - 1] != c as u8 {
-            complete = false;
-            break;
-        }
-        qi -= 1;
-        matched += 1;
-    }
-    if complete && matched > 0 {
-        return true;
-    }
+/// The shortest number a suffix match accepts: a local number without its
+/// area code. Shorter ones (carrier short codes like 456) match only exactly.
+const MIN_SUFFIX_DIGITS: usize = 7;
 
-    let mut qi = query_digits.len();
-    for c in addr.chars().rev().filter(|c| c.is_ascii_digit()) {
-        if qi == 0 {
-            break;
-        }
-        if query_digits.as_bytes()[qi - 1] != c as u8 {
-            return false;
-        }
-        qi -= 1;
+/// True when the digit strings are equal, or the shorter one, of at least
+/// [`MIN_SUFFIX_DIGITS`], ends the longer. Compares digits directly from the
+/// string ends so phone lookups allocate nothing.
+fn phone_digits_match(addr: &str, query_digits: &str) -> bool {
+    let addr_len = addr.chars().filter(char::is_ascii_digit).count();
+    let shorter = addr_len.min(query_digits.len());
+    if shorter == 0 || (addr_len != query_digits.len() && shorter < MIN_SUFFIX_DIGITS) {
+        return false;
     }
-    qi == 0
+    addr.chars()
+        .rev()
+        .filter(char::is_ascii_digit)
+        .zip(query_digits.bytes().rev())
+        .all(|(a, q)| a as u8 == q)
 }
 
-fn contact_matches_parsed(contact: &Contact, parsed: &ParsedQuery) -> bool {
+fn addresses_match_parsed(addresses: &[ContactAddress], parsed: &ParsedQuery) -> bool {
     match parsed {
-        ParsedQuery::Email(query_email) => contact.addresses.iter().any(|addr| {
+        ParsedQuery::Email(query_email) => addresses.iter().any(|addr| {
             addr.kind == "email" && email_eq(query_email, &addr.value)
         }),
-        ParsedQuery::Phone(query_digits) => contact.addresses.iter().any(|addr| {
+        ParsedQuery::Phone(query_digits) => addresses.iter().any(|addr| {
             addr.kind == "phone" && phone_digits_match(&addr.value, query_digits)
         }),
     }
+}
+
+fn contact_matches_parsed(contact: &Contact, parsed: &ParsedQuery) -> bool {
+    addresses_match_parsed(&contact.addresses, parsed)
 }
 
 // ---------------------------------------------------------------------------
@@ -122,7 +111,8 @@ fn contact_matches_parsed(contact: &Contact, parsed: &ParsedQuery) -> bool {
 /// * `tel:…` – tolerant digit-suffix match. Reduce the query and each contact
 ///   phone address to digits only. The query matches if one digit string is a
 ///   suffix of the other (tolerates missing/extra country codes and arbitrary
-///   formatting). Empty digit strings never match.
+///   formatting), the shorter having at least 7 digits; shorter numbers must
+///   be equal. Empty digit strings never match.
 ///
 /// A phone query never matches an email address and vice versa.
 pub fn contact_matches_address(contact: &Contact, query: &str) -> bool {
@@ -130,6 +120,12 @@ pub fn contact_matches_address(contact: &Contact, query: &str) -> bool {
         Some(parsed) => contact_matches_parsed(contact, &parsed),
         None => false,
     }
+}
+
+/// Whether `query` is one of `addresses`, matched as in
+/// [`contact_matches_address`].
+pub fn address_in(addresses: &[ContactAddress], query: &str) -> bool {
+    parse_query(query).is_some_and(|parsed| addresses_match_parsed(addresses, &parsed))
 }
 
 /// Return a reference to the **first** contact in slice order for which
@@ -537,6 +533,24 @@ mod tests {
         assert!(
             contact_matches_address(&contact, "tel:+15555550100"),
             "short local number with 7 digits should match as suffix of full number",
+        );
+    }
+
+    #[test]
+    fn phone_short_code_matches_only_itself() {
+        let contact = Contact {
+            uid: "u9".into(),
+            display_name: "T-Mobile".into(),
+            avatar: None,
+            addresses: vec![ContactAddress {
+                value: "tel:456".into(),
+                kind: "phone".into(),
+            }],
+        };
+        assert!(contact_matches_address(&contact, "tel:456"));
+        assert!(
+            !contact_matches_address(&contact, "tel:+16313159456"),
+            "a short code is not the end of every number that ends in it",
         );
     }
 

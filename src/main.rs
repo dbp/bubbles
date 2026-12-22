@@ -6,6 +6,7 @@ mod protocol;
 mod retry;
 mod runtime;
 mod setup;
+mod spam;
 mod store;
 mod text_scale;
 mod time_format;

@@ -221,6 +221,10 @@ pub fn migrate(c: &Connection) -> rusqlite::Result<()> {
         )?;
         v = 11;
     }
+    if v < 12 {
+        delete_funding_spam(c)?;
+        v = 12;
+    }
     c.pragma_update(None, "user_version", v)?;
     Ok(())
 }
@@ -695,10 +699,64 @@ pub fn message_link_previews_for(
     Ok(out)
 }
 
+/// An inbound 1:1 text offering business funding ([`crate::spam`]) from an
+/// address not in Contacts. These are never stored.
+fn is_funding_spam(c: &Connection, m: &IncomingMessage) -> rusqlite::Result<bool> {
+    if m.is_from_me
+        || m.chat.is_group()
+        || !m.text.as_deref().is_some_and(crate::spam::is_funding_offer)
+    {
+        return Ok(false);
+    }
+    Ok(match &m.sender {
+        Some(sender) => !crate::contacts::address_in(&contact_addresses(c)?, sender),
+        None => true,
+    })
+}
+
+/// Deletes the stored messages [`is_funding_spam`] would have kept out:
+/// those that arrived before it did.
+fn delete_funding_spam(c: &Connection) -> rusqlite::Result<()> {
+    let addresses = contact_addresses(c)?;
+    let mut stmt = c.prepare(
+        "SELECT m.guid, m.text, h.address
+         FROM message m
+         JOIN chat ch ON ch.id = m.chat_id
+         LEFT JOIN handle h ON h.id = m.sender_handle_id
+         WHERE m.is_from_me = 0 AND ch.is_group = 0
+           AND m.associated_guid IS NULL AND m.text IS NOT NULL",
+    )?;
+    let mut spam = Vec::new();
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+    })? {
+        let (guid, text, sender) = row?;
+        if crate::spam::is_funding_offer(&text)
+            && !sender.is_some_and(|s| crate::contacts::address_in(&addresses, &s))
+        {
+            spam.push(guid);
+        }
+    }
+    let tx = c.unchecked_transaction()?;
+    for guid in &spam {
+        delete_message_by_guid(&tx, guid)?;
+    }
+    tx.commit()?;
+    log::info!("deleted {} stored funding offers", spam.len());
+    Ok(())
+}
+
+fn contact_addresses(c: &Connection) -> rusqlite::Result<Vec<ContactAddress>> {
+    let mut stmt = c.prepare_cached("SELECT value, kind FROM contact_address")?;
+    let rows = stmt.query_map([], |r| Ok(ContactAddress { value: r.get(0)?, kind: r.get(1)? }))?;
+    rows.collect()
+}
+
 /// Apply one inbound event in a transaction.
 pub fn apply_blocking(c: &mut Connection, ingest: Ingest) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     match ingest {
+        Ingest::Message(m) if is_funding_spam(&tx, &m)? => delete_message_by_guid(&tx, &m.guid)?,
         Ingest::Message(m) => insert_message(&tx, &m)?,
         Ingest::Tapback(t) => insert_tapback(&tx, &t)?,
         Ingest::LinkPreview(p) => upsert_message_link_preview(&tx, &p)?,
@@ -2025,6 +2083,90 @@ mod tests {
         assert_eq!(mappings, 0, "record mapping is cleaned up");
     }
 
+    const FUNDING_OFFER: &str =
+        "Hey Matthew Its Deborah :) We can fund you 100,000 today, no brokers and no fees! What's your best email?";
+    const ME: &str = "tel:+14015550100";
+
+    /// `text` from `sender`, in a chat with `others` and us.
+    fn texted(guid: &str, sender: &str, others: &[&str], text: &str) -> IncomingMessage {
+        let mut participants = vec![ME.to_string()];
+        participants.extend(others.iter().map(|o| o.to_string()));
+        IncomingMessage {
+            guid: guid.into(),
+            chat: ChatRef { participants, display_name: None, service: Some("SMS".into()) },
+            sender: Some(sender.into()),
+            is_from_me: sender == ME,
+            text: Some(text.into()),
+            date: 1000,
+            ..Default::default()
+        }
+    }
+
+    fn stored_guids(c: &Connection) -> Vec<String> {
+        let mut stmt = c.prepare("SELECT guid FROM message ORDER BY guid").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn friend(c: &Connection) {
+        upsert_contact(
+            c,
+            &Contact {
+                uid: "friend".into(),
+                display_name: "Friend".into(),
+                avatar: None,
+                addresses: vec![ContactAddress {
+                    value: "tel:(617) 555-0199".into(),
+                    kind: "phone".into(),
+                }],
+            },
+        )
+        .unwrap();
+    }
+
+    /// Pin: a funding offer texted 1:1 by an address not in Contacts is not
+    /// stored, and takes any stored copy with it. The same text from a
+    /// contact, in a group, or from us is kept.
+    #[test]
+    fn funding_offers_from_strangers_are_not_stored() {
+        let mut c = db();
+        friend(&c);
+        let stranger = "tel:+16314056893";
+        apply_blocking(&mut c, Ingest::Message(texted("hi", stranger, &[stranger], "Hi, who is this?"))).unwrap();
+        apply_blocking(&mut c, Ingest::Message(texted("offer", stranger, &[stranger], FUNDING_OFFER))).unwrap();
+        let friend_addr = "tel:+16175550199";
+        apply_blocking(&mut c, Ingest::Message(texted("contact", friend_addr, &[friend_addr], FUNDING_OFFER))).unwrap();
+        apply_blocking(&mut c, Ingest::Message(texted("group", stranger, &[stranger, friend_addr], FUNDING_OFFER))).unwrap();
+        apply_blocking(&mut c, Ingest::Message(texted("mine", ME, &[stranger], FUNDING_OFFER))).unwrap();
+        assert_eq!(stored_guids(&c), ["contact", "group", "hi", "mine"]);
+
+        insert_message(&c, &texted("old-offer", stranger, &[stranger], FUNDING_OFFER)).unwrap();
+        apply_blocking(&mut c, Ingest::Message(texted("old-offer", stranger, &[stranger], FUNDING_OFFER))).unwrap();
+        assert_eq!(stored_guids(&c), ["contact", "group", "hi", "mine"], "a re-synced copy removes the stored one");
+    }
+
+    /// Pin: the migration that started filtering deletes the funding offers
+    /// stored before it, and the chats they leave empty.
+    #[test]
+    fn migration_deletes_stored_funding_offers() {
+        let c = db();
+        friend(&c);
+        let stranger = "tel:+16314056893";
+        let other = "tel:+12548529518";
+        let friend_addr = "tel:+16175550199";
+        insert_message(&c, &texted("offer", stranger, &[stranger], FUNDING_OFFER)).unwrap();
+        insert_message(&c, &texted("hi", other, &[other], "Hi, who is this?")).unwrap();
+        insert_message(&c, &texted("offer2", other, &[other], FUNDING_OFFER)).unwrap();
+        insert_message(&c, &texted("contact", friend_addr, &[friend_addr], FUNDING_OFFER)).unwrap();
+        c.pragma_update(None, "user_version", 11).unwrap();
+
+        migrate(&c).unwrap();
+
+        assert_eq!(stored_guids(&c), ["contact", "hi"]);
+        let chats: Vec<String> = query_chats(&c).unwrap().into_iter().map(|ch| ch.key).collect();
+        assert_eq!(chats.len(), 2, "the offer-only chat is gone: {chats:?}");
+        assert!(!chats.iter().any(|k| k.contains("6314056893")));
+    }
+
     #[test]
     fn receipt_updates_existing_message() {
         let mut c = db();
@@ -3121,7 +3263,7 @@ mod tests {
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 11, "user_version must be 11 after migration from a v4 base");
+        assert_eq!(v, 12, "user_version must be 12 after migration from a v4 base");
     }
 
     #[test]
@@ -3734,12 +3876,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_bumps_user_version_to_11() {
+    fn migration_bumps_user_version_to_12() {
         let c = db();
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 11, "migration must bump user_version to 11");
+        assert_eq!(v, 12, "migration must bump user_version to 12");
         let cloud_record_table: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cloud_record'",
